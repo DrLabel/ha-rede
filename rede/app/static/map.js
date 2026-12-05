@@ -22,16 +22,26 @@ const NetMap = (() => {
     wired: "M-6-5 H6 V3 H-6 Z M-2 7 H2 M0 3 V7",
   };
 
+  // localStorage pode não existir (modo privado, iframe sem permissão): nunca falhar por isso
+  const store = {
+    get(k, def) { try { const v = localStorage.getItem(k); return v == null ? def : JSON.parse(v); } catch { return def; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sem armazenamento */ } },
+  };
   let svg, root, gEdges, gNodes, tip, measureCtx;
   let data = [];
-  let collapsed = new Set(JSON.parse(localStorage.getItem("rede.map.collapsed") || "[]"));
-  let view = JSON.parse(localStorage.getItem("rede.map.view") || "null"); // {x,y,k}
+  let collapsed = new Set(store.get("rede.map.collapsed", []));
+  let view = store.get("rede.map.view", null); // {x,y,k}
   let positions = new Map();   // id -> {x,y} da última renderização (para animar)
   let onSelect = () => {};
   let highlight = "";
   let firstDraw = true;
 
-  const css = (n) => getComputedStyle(document.documentElement).getPropertyValue("--" + n).trim();
+  let colors = {};
+  const readColors = () => {
+    const cs = getComputedStyle(document.documentElement);
+    for (const k of ["good", "fair", "poor", "wired"]) colors[k] = cs.getPropertyValue("--" + k).trim();
+  };
+  const css = (n) => colors[n];
   const sigColor = (rssi) => (rssi == null ? css("wired") : rssi >= -60 ? css("good") : rssi >= -70 ? css("fair") : css("poor"));
   const el = (tag, attrs = {}, parent) => {
     const e = document.createElementNS(NS, tag);
@@ -61,14 +71,17 @@ const NetMap = (() => {
   }
 
   // ---------------------------------------------------------------- pan / zoom
+  let saveTimer = null;
   function applyView() {
     root.setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`);
-    localStorage.setItem("rede.map.view", JSON.stringify(view));
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => store.set("rede.map.view", view), 300);
   }
   function setupPanZoom() {
     let drag = null;
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
+      if (!ev.deltaY) return; // scroll horizontal do trackpad
       const r = svg.getBoundingClientRect();
       const mx = ev.clientX - r.left, my = ev.clientY - r.top;
       const k = Math.min(3, Math.max(0.15, view.k * (ev.deltaY < 0 ? 1.12 : 1 / 1.12)));
@@ -89,15 +102,26 @@ const NetMap = (() => {
       view.y = ev.clientY - drag.y;
       applyView();
     });
-    svg.addEventListener("pointerup", () => { drag = null; svg.classList.remove("dragging"); });
+    const endDrag = () => { drag = null; svg.classList.remove("dragging"); };
+    svg.addEventListener("pointerup", endDrag);
+    svg.addEventListener("pointercancel", endDrag);
+    svg.addEventListener("lostpointercapture", endDrag);
   }
 
-  function fit() {
+  // readable=true: não descer abaixo de 0,6 (mapas grandes ficam legíveis, centrados na raiz)
+  function fit(readable) {
     const b = root.getBBox();
     const r = svg.getBoundingClientRect();
     if (!b.width || !r.width) return;
-    const k = Math.min(1.4, Math.max(0.15, Math.min((r.width - 40) / b.width, (r.height - 40) / b.height)));
-    view = { k, x: (r.width - b.width * k) / 2 - b.x * k, y: (r.height - b.height * k) / 2 - b.y * k };
+    let k = Math.min(1.4, Math.max(0.15, Math.min((r.width - 40) / b.width, (r.height - 40) / b.height)));
+    if (readable === true && k < 0.6) {
+      k = 0.6;
+      const rootPos = current.get("gw");
+      const ry = rootPos ? rootPos.y : b.y + b.height / 2;
+      view = { k, x: 40 - b.x * k + R * k, y: r.height / 2 - ry * k };
+    } else {
+      view = { k, x: (r.width - b.width * k) / 2 - b.x * k, y: (r.height - b.height * k) / 2 - b.y * k };
+    }
     applyView();
   }
 
@@ -132,8 +156,10 @@ const NetMap = (() => {
       const kids = collapsed.has(n.id) ? [] : n.children;
       n.hidden = n.children.length - kids.length ? countLeaves(n) : 0;
       if (!kids.length) {
-        n.y = y;
-        y += ROW;
+        // equipamentos sem filhos têm rótulo por baixo do círculo: precisam de mais espaço
+        const h = n.kind === "client" ? ROW : ROW * 1.9;
+        n.y = y + (h - ROW) / 2;
+        y += h;
       } else {
         kids.forEach((c) => walk(c, depth + 1));
         // infraestrutura: centrada nos filhos
@@ -176,11 +202,14 @@ const NetMap = (() => {
     if (n.kind === "client") {
       const icon = n.link === "wifi" ? ICONS.wifi : ICONS.wired;
       const label = clip(String(n.label || ""), 26);
-      const w = Math.max(70, textWidth(label) + 44);
+      const dbm = n.link === "wifi" && n.rssi != null ? `${n.rssi}` : "";
+      const dbmW = dbm ? textWidth(dbm, "10.5px system-ui") + 8 : 0;
+      const w = Math.max(70, textWidth(label) + 44 + dbmW);
       const col = n.link === "wifi" ? sigColor(n.rssi) : "";
       el("rect", { x: 0, y: -PILL_H / 2, width: w, height: PILL_H, rx: PILL_H / 2, class: "pill" }, g).style.stroke = col;
       el("path", { d: icon, transform: `translate(16,0) scale(.75)`, class: "icon" }, g).style.stroke = col;
       el("text", { x: 30, y: 4, class: "pill-text" }, g).textContent = label;
+      if (dbm) el("text", { x: w - 14, y: 4, class: "pill-dbm", "text-anchor": "end" }, g).textContent = dbm;
       if (!n.reserved) el("circle", { cx: w - 9, cy: -PILL_H / 2 + 6, r: 3, class: "noreserve" }, g);
       n.width = w;
     } else {
@@ -199,6 +228,10 @@ const NetMap = (() => {
     if (!svg) return;
     const rootNode = buildTree();
     if (!rootNode) return;
+    readColors();
+    // esquecer ramos recolhidos que já não existem
+    const ids = new Set(data.map((n) => n.id));
+    for (const id of collapsed) if (!ids.has(id)) collapsed.delete(id);
     const nodes = layout(rootNode);
     const byId = new Map(nodes.map((n) => [n.id, n]));
     const q = highlight.toLowerCase();
@@ -227,14 +260,14 @@ const NetMap = (() => {
         else p.setAttribute("d", d);
         positions.set(id, d);
         const t = g.lastChild;
-        t.textContent = c.edge_label || "";
+        t.textContent = c.kind === "client" ? "" : c.edge_label || "";
         t.setAttribute("x", c.x - (c.kind === "client" ? 8 : R + 4));
         t.setAttribute("y", c.y - 5);
         t.setAttribute("text-anchor", "end");
         g.classList.toggle("dim", !!q && !matches(c, q));
       }
     }
-    gEdges.querySelectorAll(":scope > g").forEach((g) => { if (!seenE.has(g.dataset.id)) fadeOut(g, () => positions.delete(g.dataset.id)); });
+    gEdges.querySelectorAll(":scope > g[data-id]").forEach((g) => { const id = g.dataset.id; if (!seenE.has(id)) fadeOut(g, () => positions.delete(id)); });
 
     // ---- nós
     const seenN = new Set();
@@ -244,8 +277,8 @@ const NetMap = (() => {
       const isNew = !g;
       if (isNew) {
         g = el("g", { "data-id": n.id, class: "node" }, gNodes);
-        g.addEventListener("click", (ev) => { ev.stopPropagation(); clickNode(g.dataset.id); });
-        g.addEventListener("pointerenter", (ev) => showTip(g.dataset.id, ev));
+        g.addEventListener("click", (ev) => { ev.stopPropagation(); if (g.dataset.id) clickNode(g.dataset.id); });
+        g.addEventListener("pointerenter", (ev) => { if (g.dataset.id) showTip(g.dataset.id, ev); });
         g.addEventListener("pointermove", (ev) => moveTip(ev));
         g.addEventListener("pointerleave", () => (tip.hidden = true));
       }
@@ -265,15 +298,17 @@ const NetMap = (() => {
       }
       positions.set("n:" + n.id, to);
     }
-    gNodes.querySelectorAll(":scope > g").forEach((g) => { if (!seenN.has(g.dataset.id)) fadeOut(g, () => positions.delete("n:" + g.dataset.id)); });
+    gNodes.querySelectorAll(":scope > g[data-id]").forEach((g) => { const id = g.dataset.id; if (!seenN.has(id)) fadeOut(g, () => positions.delete("n:" + id)); });
 
     current = byId;
+    if (firstDraw && !svg.getBoundingClientRect().width) return; // escondido: ajustar quando ficar visível
     if (firstDraw) {
       firstDraw = false;
-      if (view) applyView(); else { view = { x: 0, y: 0, k: 1 }; requestAnimationFrame(fit); }
+      if (view) applyView(); else { view = { x: 0, y: 0, k: 1 }; requestAnimationFrame(() => fit(true)); }
     }
   }
   let current = new Map();
+  let searchTimer = null;
 
   // anima um atributo SVG interpolando os números das duas strings
   function animateAttr(node, attr, from, to, ms = 600) {
@@ -292,9 +327,13 @@ const NetMap = (() => {
     };
     requestAnimationFrame(step);
   }
+  // o elemento deixa de ter data-id: um render seguinte já não o encontra nem o reutiliza
   function fadeOut(g, done) {
+    g.dataset.dying = g.dataset.id;
+    delete g.dataset.id;
+    done && done();
     const a = g.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 400 });
-    a.onfinish = () => { g.remove(); done && done(); };
+    a.onfinish = () => g.remove();
   }
 
   function matches(n, q) {
@@ -306,7 +345,7 @@ const NetMap = (() => {
     if (!n) return;
     if (n.children.length) {
       if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id);
-      localStorage.setItem("rede.map.collapsed", JSON.stringify([...collapsed]));
+      store.set("rede.map.collapsed", [...collapsed]);
       render();
     }
     onSelect(n);
@@ -330,12 +369,15 @@ const NetMap = (() => {
     init,
     update(nodes) { data = nodes; render(); },
     fit,
-    search(q) { highlight = q || ""; render(); },
+    search(q) {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { highlight = q || ""; render(); }, 150);
+    },
     collapseClients() {
       data.filter((n) => data.some((c) => c.parent === n.id && c.kind === "client")).forEach((n) => collapsed.add(n.id));
-      localStorage.setItem("rede.map.collapsed", JSON.stringify([...collapsed]));
+      store.set("rede.map.collapsed", [...collapsed]);
       render();
     },
-    expandAll() { collapsed.clear(); localStorage.setItem("rede.map.collapsed", "[]"); render(); },
+    expandAll() { collapsed.clear(); store.set("rede.map.collapsed", []); render(); },
   };
 })();

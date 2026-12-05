@@ -269,6 +269,7 @@ $("#d-table").addEventListener("click", async (ev) => {
 // ------------------------------------------------------------------ mapa
 let mapReady = false;
 let mapTimer = null;
+let mapReq = 0;
 const MAP_EVERY = 30000;
 
 loaders.mapa = async () => {
@@ -279,7 +280,9 @@ loaders.mapa = async () => {
     });
     mapReady = true;
   }
+  const req = ++mapReq;
   const d = await api("api/map");
+  if (req !== mapReq) return; // chegou uma resposta mais recente entretanto
   showErrors(d.errors);
   NetMap.update(d.nodes);
   $("#m-updated").textContent = "atualizado às " + new Date().toLocaleTimeString("pt-PT");

@@ -50,7 +50,7 @@ td.mono, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-siz
 .tag.warn { background: var(--fair); color: #000; }
 .tag.pub { background: var(--poor); color: #fff; }
 #map { position: relative; height: calc(100vh - 150px); min-height: 400px; background: var(--map-bg); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.netmap { display: block; cursor: grab; user-select: none; }
+.netmap { display: block; cursor: grab; user-select: none; touch-action: none; }
 .netmap.dragging { cursor: grabbing; }
 .netmap .edge { fill: none; stroke: var(--map-line); stroke-width: 1.4; }
 .netmap .edge.uplink { stroke: var(--map-uplink); stroke-width: 2.2; }
@@ -68,6 +68,7 @@ td.mono, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-siz
 .netmap .pill { fill: var(--map-pill); stroke: var(--map-node-border); stroke-width: 1.3; }
 .netmap .pill-text { fill: var(--map-text); font-size: 12px; }
 .netmap .noreserve { fill: var(--fair); }
+.netmap .pill-dbm { fill: var(--map-muted); font-size: 10.5px; }
 .netmap .badge { fill: var(--accent); }
 .netmap .badge-text { fill: #fff; font-size: 10px; font-weight: 700; }
 .netmap .collapsible:hover .infra { stroke: var(--accent); }

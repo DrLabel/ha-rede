@@ -340,10 +340,11 @@ class App:
         d = await self._collect()
         clients = self._merge_clients(d)
         topo: dict = {}
-        if self.om:
+        omada_failed = any(e.startswith("om_") for e in d["_errors"])
+        if self.om and not omada_failed:
             try:
-                topo = await self.om.topology()
-            except ApiError as err:
+                topo = await self.om.topology() or {}
+            except Exception as err:  # noqa: BLE001 — Omada em baixo: mapa só com o pfSense
                 d["_errors"].append(f"topologia: {err}")
         devs = {norm_mac(x.get("mac")): x for x in d["om_devices"]}
         tnodes = {norm_mac(n.get("mac")): n for n in topo.get("topologyNodes") or []}
@@ -402,14 +403,24 @@ class App:
                 "ip": dv.get("ip") or "",
                 "mac": mac,
                 "model": dv.get("model") or tn.get("model") or "",
-                "port": (wd or {}).get("upLinkPort", {}).get("port") if wd else None,
+                "port": (wd.get("upLinkPort") or {}).get("port") if wd else None,
             }
         for mac, n in infra.items():
             if n["parent"] != "gw" and n["parent"] not in infra:
                 n["parent"] = "gw"
+        # laços na topologia (ex. mesh A→B→A) deixariam ramos fora do mapa: cortar no gateway
+        for n in infra.values():
+            seen, cur = set(), n
+            while cur and cur["parent"] != "gw":
+                if cur["id"] in seen:
+                    n["parent"], n["link"], n["edge_label"] = "gw", "unknown", ""
+                    break
+                seen.add(cur["id"])
+                cur = infra.get(cur["parent"])
         nodes.extend(infra.values())
 
         cl_nodes: list[dict] = []
+        net_ids: set[str] = set()
         for c in clients:
             if not c["online"] or c["mac"] in infra:
                 continue
@@ -435,7 +446,8 @@ class App:
                 node.update(parent=lk["switch_mac"], link="wired", port=lk.get("port"), edge_label=f"p{lk.get('port')}" if lk.get("port") is not None else "")
             else:
                 netid = "net:" + (c["iface"] or "outras")
-                if not any(n["id"] == netid for n in nodes):
+                if netid not in net_ids:
+                    net_ids.add(netid)
                     nodes.append(
                         {
                             "id": netid, "parent": "gw", "kind": "network", "online": True, "link": "wired",

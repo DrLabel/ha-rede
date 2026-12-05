@@ -1,0 +1,31 @@
+name: Rede
+version: "0.2.1"
+slug: rede
+description: Gerir o pfSense e o Omada numa só interface (clientes, mapa, reservas DHCP, HAProxy)
+url: https://github.com/DrLabel/ha-rede
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:lan
+panel_title: Rede
+options:
+  pfsense_url: "https://192.168.1.1:8443"
+  pfsense_api_key: ""
+  omada_url: "https://192.168.1.2:8043"
+  omada_id: ""
+  omada_client_id: ""
+  omada_client_secret: ""
+  verify_ssl: false
+schema:
+  pfsense_url: url
+  pfsense_api_key: "password?"
+  omada_url: url
+  omada_id: "str?"
+  omada_client_id: "str?"
+  omada_client_secret: "password?"
+  verify_ssl: bool

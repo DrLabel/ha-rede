@@ -4,13 +4,16 @@ Interface única para o **pfSense** e o **Omada Controller**, na barra lateral d
 
 ## Separadores
 
-- **Clientes**: lista única com nome, IP, MAC, rede/VLAN, ligação (AP + SSID ou switch + porta), sinal Wi‑Fi
+- **Clientes**: lista única com nome, IP, MAC, rede/VLAN, ligação (AP + SSID ou switch + porta), sinal Wi-Fi
   e reserva DHCP. Junta as reservas e leases do DHCP do pfSense, a tabela ARP e os clientes do Omada (pelo MAC).
   O nome vem, por esta ordem, da descrição da reserva, do hostname da reserva, do nome no Omada e do hostname do DHCP.
   O botão **Reservar** cria uma reserva com o IP atual.
 - **Mapa**: árvore pfSense → switch → APs (incluindo mesh) → clientes, com a cor do sinal; atualiza a cada 30 s.
   Portas do switch com vários equipamentos aparecem como um nó "Porta N" (switch não gerido ou hipervisor). O que só
   aparece na ARP do pfSense fica pendurado na rede respetiva. Clicar num AP/switch recolhe ou abre os clientes.
+- **Wi-Fi** (clientes Wi-Fi, na tabela ou ao clicar no cliente no mapa): religar o cliente para procurar o AP com
+  melhor sinal, prendê-lo a um AP (útil para câmaras e IoT que ficam agarrados a um AP fraco) ou soltá-lo. Prender
+  manda logo religar se o cliente estiver noutro AP. O cliente fica sem rede alguns segundos.
 - **Reservas DHCP**: lista, cria, edita e apaga reservas em cada interface do pfSense. Pode usar a descrição como
   nome do cliente no Omada.
 - **HAProxy**: domínios publicados (frontend → backend → servidor), com o estado de cada servidor visto pelo HA (TCP),
@@ -26,7 +29,7 @@ Todas as alterações pedem confirmação e são aplicadas logo (o pfSense aplic
 | `pfsense_api_key` | Chave do pacote [REST API v2](https://pfrest.org) (`X-API-Key`). |
 | `omada_url` | Omada Controller (ex. `https://192.168.1.2:8043`). |
 | `omada_id` | `omadacId` do controller. |
-| `omada_client_id` / `omada_client_secret` | Aplicação da Open API (modo *Client*), com permissão de escrita para mudar nomes. |
+| `omada_client_id` / `omada_client_secret` | Aplicação da Open API (modo *Client*), com permissão de escrita para mudar nomes e religar/prender clientes. |
 | `verify_ssl` | Verificar certificados (desligado por defeito). |
 
 ### pfSense

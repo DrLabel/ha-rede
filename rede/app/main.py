@@ -614,6 +614,110 @@ class App:
         await self.om.set_client_name(mac, name)
         return web.json_response({"ok": True})
 
+    # ------------------------------------------------------------ Wi-Fi (Omada)
+    def _need_om(self) -> Omada:
+        if not self.om:
+            _fail(web.HTTPServiceUnavailable, "Omada não configurado")
+        return self.om
+
+    @staticmethod
+    def _mac_arg(value: Any) -> str:
+        mac = norm_mac(str(value or ""))
+        if not MAC_RE.match(mac):
+            _fail(web.HTTPBadRequest, "MAC inválido")
+        return mac
+
+    async def _aps(self, om: Omada) -> list[dict]:
+        aps = []
+        for d in await om.devices():
+            if str(d.get("type")).lower() != "ap" or not MAC_RE.match(norm_mac(d.get("mac"))):
+                continue
+            aps.append({"mac": norm_mac(d.get("mac")), "name": d.get("name") or d.get("mac"), "online": d.get("status") == 1})
+        aps.sort(key=lambda a: str(a["name"]).lower())
+        return aps
+
+    async def omada_wifi(self, req: web.Request) -> web.Response:
+        """Estado Wi-Fi de um cliente: AP atual, sinal, se está preso a APs, e a lista de APs."""
+        om = self._need_om()
+        mac = self._mac_arg(req.query.get("mac"))
+        aps = await self._aps(om)
+        try:
+            c = await om.client(mac)
+        except ApiError:
+            # cliente que o Omada já não lista (ex. ficou sem rede): ainda dá para o soltar
+            return web.json_response({"mac": mac, "name": mac, "found": False, "active": False, "lock": None, "aps": aps})
+        if not c.get("wireless"):
+            _fail(web.HTTPBadRequest, "Este cliente não está ligado por Wi-Fi")
+        lock = c.get("clientLockToApSetting") if isinstance(c.get("clientLockToApSetting"), dict) else {}
+        name = c.get("name") or ""
+        if _looks_like_mac(name):
+            name = c.get("hostName") or ""
+        return web.json_response(
+            {
+                "mac": mac,
+                "name": name or mac,
+                "found": True,
+                "active": bool(c.get("active")),
+                "ap": c.get("apName"),
+                "ap_mac": norm_mac(c.get("apMac")),
+                "ssid": c.get("ssid"),
+                "rssi": c.get("rssi"),
+                "channel": c.get("channel"),
+                "lock": {
+                    "enable": bool(lock.get("enable")),
+                    "aps": [
+                        {"mac": norm_mac(a.get("mac")), "name": a.get("name")}
+                        for a in lock.get("aps") or []
+                        if isinstance(a, dict)
+                    ],
+                },
+                "aps": aps,
+            }
+        )
+
+    async def omada_reconnect(self, req: web.Request) -> web.Response:
+        om = self._need_om()
+        body = await _body(req)
+        await om.reconnect(self._mac_arg(body.get("mac")))
+        return web.json_response({"ok": True})
+
+    async def omada_lock(self, req: web.Request) -> web.Response:
+        """Prende o cliente a um ou mais APs ligados ou solta-o (aps vazio) e, se estiver ligado, manda-o religar
+        quando isso o faz mudar (preso a outro AP) ou quando é solto (para procurar o melhor AP)."""
+        om = self._need_om()
+        body = await _body(req)
+        mac = self._mac_arg(body.get("mac"))
+        raw = body.get("aps")
+        if not isinstance(raw, list) or len(raw) > 32:
+            _fail(web.HTTPBadRequest, "aps tem de ser uma lista (máximo 32)")
+        wanted: list[str] = []
+        for item in raw:
+            m = norm_mac(str(item or ""))
+            if not MAC_RE.match(m):
+                _fail(web.HTTPBadRequest, f"MAC de AP inválido: {str(item)[:20]}")
+            if m not in wanted:
+                wanted.append(m)
+        if wanted:
+            aps = {a["mac"]: a for a in await self._aps(om)}
+            unknown = [m for m in wanted if m not in aps]
+            if unknown:
+                _fail(web.HTTPBadRequest, f"AP desconhecido: {', '.join(unknown)}")
+            off = [aps[m]["name"] for m in wanted if not aps[m]["online"]]
+            if off:
+                # prender a um AP desligado deixava o cliente sem rede
+                _fail(web.HTTPBadRequest, f"AP desligado: {', '.join(map(str, off))}")
+        await om.lock_to_ap(mac, wanted)
+        try:
+            c = await om.client(mac)
+        except ApiError:
+            return web.json_response({"ok": True, "reconnected": False})
+        moved = False
+        if c.get("active") and c.get("wireless") and (not wanted or norm_mac(c.get("apMac")) not in wanted):
+            await asyncio.sleep(3)  # dar tempo ao Omada para enviar o bloqueio aos APs antes de religar
+            await om.reconnect(mac)
+            moved = True
+        return web.json_response({"ok": True, "reconnected": moved})
+
     # ------------------------------------------------------------ HAProxy
     async def _tcp_check(self, host: str, port: str) -> bool | None:
         try:
@@ -914,6 +1018,9 @@ def build_app(opts: dict) -> web.Application:
     app.router.add_post("/api/dhcp", a.dhcp_save)
     app.router.add_delete("/api/dhcp", a.dhcp_delete)
     app.router.add_post("/api/omada/name", a.omada_name)
+    app.router.add_get("/api/omada/wifi", a.omada_wifi)
+    app.router.add_post("/api/omada/reconnect", a.omada_reconnect)
+    app.router.add_post("/api/omada/lock", a.omada_lock)
     app.router.add_get("/api/haproxy", a.haproxy)
     app.router.add_post("/api/haproxy/server", a.haproxy_server)
     app.router.add_post("/api/haproxy/service", a.haproxy_service)

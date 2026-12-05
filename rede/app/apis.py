@@ -205,6 +205,22 @@ class Omada:
         site = await self.site()
         await self._req("PATCH", f"v1/{self._cid}/sites/{site}/clients/{omada_mac(mac)}/name", body={"name": name})
 
+    async def client(self, mac: str) -> dict:
+        """Detalhe de um cliente (inclui clientLockToApSetting, que a lista não traz)."""
+        site = await self.site()
+        return await self._req("GET", f"v1/{self._cid}/sites/{site}/clients/{omada_mac(mac)}") or {}
+
+    async def reconnect(self, mac: str) -> None:
+        """Desliga o cliente do Wi-Fi para ele voltar a ligar-se (normalmente ao AP com melhor sinal)."""
+        site = await self.site()
+        await self._req("POST", f"v1/{self._cid}/sites/{site}/clients/{omada_mac(mac)}/reconnect", body={})
+
+    async def lock_to_ap(self, mac: str, ap_macs: list[str]) -> None:
+        """Prende o cliente aos APs indicados; lista vazia solta-o."""
+        site = await self.site()
+        body: dict = {"enable": bool(ap_macs), "aps": [omada_mac(m) for m in ap_macs]}
+        await self._req("POST", f"v1/{self._cid}/sites/{site}/clients/{omada_mac(mac)}/lock-to-ap", body=body)
+
 
 def norm_mac(mac: str | None) -> str:
     """MAC em minúsculas separado por ':' (formato do pfSense)."""

@@ -164,7 +164,7 @@ function renderClients() {
       <td class="mono">${esc(c.ip)}</td>
       <td class="mono">${esc(c.mac)}</td>
       <td>${esc(c.network)}${vlan}</td>
-      <td>${linkText(c)}</td>
+      <td>${linkText(c)}${c.link.type === "wifi" ? ` <button class="small" data-wifi="${esc(c.mac)}" title="Religar ou trocar de AP">Wi-Fi</button>` : ""}</td>
       <td>${sig}</td>
       <td>${res}</td>
     </tr>`;
@@ -178,6 +178,8 @@ $$("#c-table th").forEach((th) => th.addEventListener("click", () => {
   renderClients();
 }));
 $("#c-table").addEventListener("click", (ev) => {
+  const wmac = ev.target.dataset && ev.target.dataset.wifi;
+  if (wmac) { wifiDialog(wmac); return; }
   const mac = ev.target.dataset && ev.target.dataset.reserve;
   if (!mac) return;
   const c = clients.find((x) => x.mac === mac);
@@ -187,6 +189,60 @@ $("#c-table").addEventListener("click", (ev) => {
     descr: c.name || c.omada_name || "",
   }, () => loaders.clientes());
 });
+
+// ------------------------------------------------------------------ Wi-Fi: religar / trocar de AP
+let wifiReq = 0;
+
+async function wifiDialog(mac) {
+  const req = ++wifiReq;
+  const tab = current;
+  let w;
+  try { w = await api("api/omada/wifi?mac=" + encodeURIComponent(mac)); }
+  catch (e) { if (req === wifiReq) alert("Wi-Fi: " + e.message); return; }
+  if (req !== wifiReq) return; // entretanto foi aberto outro cliente
+  const lockedMacs = new Set(w.lock && w.lock.enable ? w.lock.aps.map((a) => a.mac) : []);
+  const locked = w.lock && w.lock.enable ? w.lock.aps.map((a) => a.name || a.mac).join(", ") : "";
+  const info = w.found === false
+    ? `<b>${esc(w.mac)}</b><br><span class="muted">O Omada não vê este cliente agora (sem rede?). Só é possível soltá-lo de um AP.</span>`
+    : [
+        `<b>${esc(w.name)}</b>`,
+        `AP atual: <b>${esc(w.ap || "?")}</b> · ${esc(w.ssid || "")}` + (w.rssi != null ? ` · <span style="color:var(--${signalClass(w.rssi)})">${esc(w.rssi)} dBm</span>` : "") + (w.channel ? ` · canal ${esc(w.channel)}` : ""),
+        locked ? `🔒 Preso a: <b>${esc(locked)}</b>` : `<span class="muted">Não está preso a nenhum AP</span>`,
+      ].join("<br>");
+  const options = [];
+  if (w.found !== false) {
+    options.push({ value: "reconnect", label: "Religar (desliga para voltar a ligar ao AP com melhor sinal)" });
+    options.push({ value: "lock", label: "Prender aos APs marcados em baixo" });
+  }
+  options.push({ value: "unlock", label: "Soltar (deixar escolher o AP)" + (w.found !== false ? " e religar" : "") });
+  const fields = [
+    { type: "text-only", html: info },
+    { name: "action", label: "Ação", type: "select", value: options[0].value, options,
+      hint: "Prender impede o cliente de ir para outros APs (útil para câmaras e IoT agarrados a um AP fraco). Se estiver noutro AP, é religado logo. Confirma que os APs escolhidos chegam ao cliente e têm a SSID dele: senão fica sem rede. O cliente fica sem rede alguns segundos." },
+  ];
+  const aps = w.aps.filter((a) => a.online || lockedMacs.has(a.mac));
+  if (w.found !== false) {
+    aps.forEach((a, i) => fields.push({
+      name: "ap_" + i, type: "checkbox", value: lockedMacs.size ? lockedMacs.has(a.mac) : a.mac === w.ap_mac,
+      label: `${a.name}${a.mac === w.ap_mac ? " (atual)" : ""}${a.online ? "" : " (desligado)"}`,
+    }));
+  }
+  dialog("Wi-Fi do cliente", fields, async (v) => {
+    let r = null;
+    if (v.action === "reconnect") {
+      await api("api/omada/reconnect", { method: "POST", body: { mac } });
+    } else if (v.action === "unlock") {
+      r = await api("api/omada/lock", { method: "POST", body: { mac, aps: [] } });
+    } else if (v.action === "lock") {
+      const chosen = aps.filter((a, i) => v["ap_" + i]).map((a) => a.mac);
+      if (!chosen.length) throw new Error("Marca pelo menos um AP");
+      r = await api("api/omada/lock", { method: "POST", body: { mac, aps: chosen } });
+    }
+    // o Omada demora uns segundos a ver o cliente outra vez
+    setTimeout(() => { if (current === tab) load(); }, 15000);
+    return r;
+  }, "Aplicar");
+}
 
 // ------------------------------------------------------------------ reservas DHCP
 let dhcp = { servers: [] };
@@ -276,7 +332,17 @@ loaders.mapa = async () => {
   if (!mapReady) {
     NetMap.init($("#map"), (n) => {
       const bits = [n.label, n.ip, n.mac, n.model, n.sub, n.ssid && `${n.ssid} ${n.rssi} dBm`].filter(Boolean);
-      $("#map-info").textContent = bits.join(" · ");
+      const info = $("#map-info");
+      info.textContent = bits.join(" · ");
+      if (n.kind === "client" && n.link === "wifi" && n.mac) {
+        const b = document.createElement("button");
+        b.className = "small";
+        b.textContent = "Wi-Fi…";
+        b.title = "Religar ou trocar de AP";
+        b.style.marginLeft = "8px";
+        b.addEventListener("click", () => wifiDialog(n.mac));
+        info.append(b);
+      }
     });
     mapReady = true;
   }

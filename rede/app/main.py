@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -878,9 +879,20 @@ async def guard(request: web.Request, handler: Any) -> web.StreamResponse:
 @web.middleware
 async def no_cache(request: web.Request, handler: Any) -> web.StreamResponse:
     resp = await handler(request)
-    if request.path.startswith("/api/"):
-        resp.headers["Cache-Control"] = "no-store"
+    # API nunca em cache; páginas e ficheiros estáticos sempre revalidados (uma versão nova do add-on
+    # não pode misturar o index.html novo com o app.js antigo)
+    resp.headers["Cache-Control"] = "no-store" if request.path.startswith("/api/") else "no-cache"
     return resp
+
+
+def _static_version() -> str:
+    """Hash dos ficheiros estáticos: muda a cada versão e força o browser a buscar os novos."""
+    h = hashlib.sha256()
+    for f in sorted(STATIC.glob("*")):
+        if f.is_file():
+            h.update(f.name.encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()[:10]
 
 
 def build_app(opts: dict) -> web.Application:
@@ -889,8 +901,11 @@ def build_app(opts: dict) -> web.Application:
     app.on_startup.append(a.start)
     app.on_cleanup.append(a.stop)
 
-    async def index(_r: web.Request) -> web.FileResponse:
-        return web.FileResponse(STATIC / "index.html")
+    version = _static_version()
+    index_html = (STATIC / "index.html").read_text().replace("__V__", version)
+
+    async def index(_r: web.Request) -> web.Response:
+        return web.Response(text=index_html, content_type="text/html")
 
     app.router.add_get("/", index)
     app.router.add_get("/api/clients", a.clients)

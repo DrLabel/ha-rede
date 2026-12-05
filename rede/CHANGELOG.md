@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Corrige o erro "Cannot read properties of null" depois de atualizar: o browser misturava o index.html novo com o app.js antigo em cache. Os ficheiros levam agora a versão no URL e são sempre revalidados.
+
 ## 0.2.0
 
 - Mapa novo em árvore horizontal (SVG próprio, sem vis-network): linhas curvas, ícones por tipo, clientes em cápsulas,

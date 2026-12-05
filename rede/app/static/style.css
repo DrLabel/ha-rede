@@ -1,0 +1,60 @@
+:root {
+  --bg: #111418; --panel: #1b1f25; --line: #2b313a; --text: #e6e8eb; --muted: #8b939e;
+  --accent: #03a9f4; --good: #43a047; --fair: #f9a825; --poor: #e53935; --wired: #7e8a97;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root { --bg: #f5f6f8; --panel: #fff; --line: #dde1e6; --text: #1d2228; --muted: #67707b; color-scheme: light; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 18px; margin: 0; }
+nav { display: flex; gap: 4px; flex: 1; flex-wrap: wrap; }
+nav button { background: none; border: 0; color: var(--muted); padding: 8px 12px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+nav button.active { color: var(--text); background: var(--line); }
+#refresh { background: none; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 4px 10px; font-size: 18px; cursor: pointer; }
+#refresh.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+main { padding: 12px 16px; }
+h2 { font-size: 15px; margin: 18px 0 8px; color: var(--muted); font-weight: 600; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+input[type=search], input[type=text], input[type=number], select {
+  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 14px;
+}
+input[type=search] { min-width: 240px; }
+button { font: inherit; }
+button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button.small { background: none; border: 1px solid var(--line); color: var(--text); border-radius: 5px; padding: 2px 8px; cursor: pointer; font-size: 12px; }
+button.small.danger { color: var(--poor); border-color: var(--poor); }
+.muted { color: var(--muted); }
+.error { color: var(--poor); }
+#errors { margin: 8px 16px 0; padding: 8px 12px; border: 1px solid var(--poor); color: var(--poor); border-radius: 6px; font-size: 13px; }
+.table-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-weight: 600; color: var(--muted); cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--panel); }
+tr:last-child td { border-bottom: 0; }
+tr.offline td { opacity: .5; }
+td.mono, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--wired); margin: 0 4px 0 8px; vertical-align: middle; }
+.dot.on { background: var(--good); } .dot.off { background: var(--line); }
+.dot.good { background: var(--good); } .dot.fair { background: var(--fair); } .dot.poor { background: var(--poor); } .dot.wired { background: var(--wired); }
+.bar { display: inline-block; width: 46px; height: 6px; background: var(--line); border-radius: 3px; vertical-align: middle; margin-right: 6px; overflow: hidden; }
+.bar > i { display: block; height: 100%; }
+.tag { display: inline-block; padding: 0 6px; border-radius: 4px; background: var(--line); font-size: 12px; margin-left: 4px; }
+.tag.warn { background: var(--fair); color: #000; }
+.tag.pub { background: var(--poor); color: #fff; }
+#map { height: calc(100vh - 150px); min-height: 400px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.legend { color: var(--muted); font-size: 13px; }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 0; width: min(520px, 94vw); }
+dialog::backdrop { background: rgba(0,0,0,.5); }
+dialog form { padding: 16px 18px; }
+dialog h3 { margin: 0 0 12px; }
+dialog label { display: block; margin: 8px 0 2px; color: var(--muted); font-size: 13px; }
+dialog label.inline { display: flex; gap: 6px; align-items: center; color: var(--text); }
+dialog input[type=text], dialog input[type=number], dialog select { width: 100%; }
+dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin: 16px 0 0; }
+dialog menu button { border: 1px solid var(--line); background: none; color: var(--text); border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+dialog menu button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.hint { color: var(--muted); font-size: 12px; margin-top: 2px; }

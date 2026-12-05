@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rede</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header>
+  <h1>Rede</h1>
+  <nav>
+    <button data-tab="clientes" class="active">Clientes</button>
+    <button data-tab="mapa">Mapa</button>
+    <button data-tab="dhcp">Reservas DHCP</button>
+    <button data-tab="haproxy">HAProxy</button>
+  </nav>
+  <button id="refresh" title="Atualizar">⟳</button>
+</header>
+<div id="errors" hidden></div>
+
+<main>
+  <section id="tab-clientes">
+    <div class="toolbar">
+      <input id="c-search" type="search" placeholder="Procurar nome, IP, MAC, AP…">
+      <select id="c-net"><option value="">Todas as redes</option></select>
+      <select id="c-link">
+        <option value="">Wi-Fi e cabo</option>
+        <option value="wifi">Só Wi-Fi</option>
+        <option value="cabo">Só cabo</option>
+        <option value="desconhecido">Sem Omada</option>
+      </select>
+      <label><input id="c-offline" type="checkbox"> mostrar offline</label>
+      <label><input id="c-noreserve" type="checkbox"> só sem reserva</label>
+      <span id="c-count" class="muted"></span>
+    </div>
+    <div class="table-wrap">
+      <table id="c-table">
+        <thead><tr>
+          <th data-sort="online"></th>
+          <th data-sort="name">Nome</th>
+          <th data-sort="ip">IP</th>
+          <th data-sort="mac">MAC</th>
+          <th data-sort="network">Rede / VLAN</th>
+          <th data-sort="link">Ligação</th>
+          <th data-sort="rssi">Sinal</th>
+          <th data-sort="reserved">Reserva</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-mapa" hidden>
+    <div class="toolbar">
+      <label><input id="m-clients" type="checkbox" checked> mostrar clientes</label>
+      <label><input id="m-arp" type="checkbox"> clientes fora do Omada</label>
+      <span class="legend"><i class="dot good"></i>bom ≥ −60 <i class="dot fair"></i>−60…−70 <i class="dot poor"></i>&lt; −70 dBm <i class="dot wired"></i>cabo</span>
+    </div>
+    <div id="map"></div>
+    <div id="map-info" class="muted"></div>
+  </section>
+
+  <section id="tab-dhcp" hidden>
+    <div class="toolbar">
+      <select id="d-server"></select>
+      <input id="d-search" type="search" placeholder="Procurar…">
+      <button id="d-new" class="primary">+ Nova reserva</button>
+      <span id="d-range" class="muted"></span>
+    </div>
+    <div class="table-wrap">
+      <table id="d-table">
+        <thead><tr><th></th><th>IP</th><th>MAC</th><th>Hostname</th><th>Descrição</th><th>Nome no Omada</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-haproxy" hidden>
+    <div class="toolbar">
+      <button id="h-new" class="primary">+ Publicar serviço</button>
+      <span class="muted">Estado = ligação TCP do HA ao servidor (não o health check do HAProxy). As alterações demoram alguns segundos a ficar ativas.</span>
+    </div>
+    <h2>Serviços publicados</h2>
+    <div class="table-wrap">
+      <table id="h-services">
+        <thead><tr><th>Domínio</th><th>Frontend</th><th>Backend</th><th>Servidor</th><th>Estado</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <h2>Frontends</h2>
+    <div class="table-wrap">
+      <table id="h-frontends">
+        <thead><tr><th>Nome</th><th>Estado</th><th>Escuta em</th><th>Backend por defeito</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlg-form">
+    <h3 id="dlg-title"></h3>
+    <div id="dlg-body"></div>
+    <p id="dlg-error" class="error" hidden></p>
+    <menu>
+      <button value="cancel" formnovalidate>Cancelar</button>
+      <button id="dlg-ok" value="ok" class="primary">Guardar</button>
+    </menu>
+  </form>
+</dialog>
+
+<script src="static/vis-network.min.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>

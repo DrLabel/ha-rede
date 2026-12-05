@@ -1,5 +1,5 @@
 name: Rede
-version: "0.1.0"
+version: "0.2.0"
 slug: rede
 description: Gerir o pfSense e o Omada numa só interface (clientes, mapa, reservas DHCP, HAProxy)
 url: https://github.com/DrLabel/ha-rede

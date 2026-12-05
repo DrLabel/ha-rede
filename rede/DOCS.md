@@ -8,7 +8,7 @@ Interface única para o **pfSense** e o **Omada Controller**, na barra lateral d
   e reserva DHCP. Junta as reservas e leases do DHCP do pfSense, a tabela ARP e os clientes do Omada (pelo MAC).
   O nome vem, por esta ordem, da descrição da reserva, do hostname da reserva, do nome no Omada e do hostname do DHCP.
   O botão **Reservar** cria uma reserva com o IP atual.
-- **Mapa**: pfSense → switches → APs (pela porta de uplink do Omada) → clientes, com a cor do sinal.
+- **Mapa**: árvore pfSense → switch → APs (incluindo mesh) → clientes, com a cor do sinal; atualiza a cada 30 s.
   "Clientes fora do Omada" mostra o que só aparece na ARP do pfSense (outras VLANs, por exemplo).
 - **Reservas DHCP**: lista, cria, edita e apaga reservas em cada interface do pfSense. Pode usar a descrição como
   nome do cliente no Omada.

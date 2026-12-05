@@ -53,9 +53,13 @@
 
   <section id="tab-mapa" hidden>
     <div class="toolbar">
-      <label><input id="m-clients" type="checkbox" checked> mostrar clientes</label>
-      <label><input id="m-arp" type="checkbox"> clientes fora do Omada</label>
-      <span class="legend"><i class="dot good"></i>bom ≥ −60 <i class="dot fair"></i>−60…−70 <i class="dot poor"></i>&lt; −70 dBm <i class="dot wired"></i>cabo</span>
+      <input id="m-search" type="search" placeholder="Procurar no mapa…">
+      <button class="small" id="m-fit">Ajustar</button>
+      <button class="small" id="m-expand">Expandir tudo</button>
+      <button class="small" id="m-collapse">Recolher clientes</button>
+      <label><input id="m-auto" type="checkbox" checked> atualizar a cada 30 s</label>
+      <span id="m-updated" class="muted"></span>
+      <span class="legend"><i class="dot good"></i>≥ −60 <i class="dot fair"></i>−60…−70 <i class="dot poor"></i>&lt; −70 dBm · tracejado = Wi‑Fi/mesh · <i class="dot noreserve-dot"></i>sem reserva</span>
     </div>
     <div id="map"></div>
     <div id="map-info" class="muted"></div>
@@ -110,7 +114,7 @@
   </form>
 </dialog>
 
-<script src="static/vis-network.min.js"></script>
+<script src="static/map.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

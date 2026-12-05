@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Mapa novo em árvore horizontal (SVG próprio, sem vis-network): linhas curvas, ícones por tipo, clientes em cápsulas,
+  Wi‑Fi e mesh a tracejado com a cor do sinal, canais e número de clientes por AP.
+- Usa a topologia do Omada (v2): mostra a cadeia mesh entre APs.
+- Portas do switch com vários equipamentos aparecem como nó intermédio (switch não gerido / hipervisor).
+- Atualiza sozinho a cada 30 s com animação; zoom, posição e ramos recolhidos ficam guardados.
+- Procurar, ajustar, expandir/recolher; clicar num AP/switch recolhe os clientes.
+
 ## 0.1.0
 
 - Primeira versão: lista única de clientes (pfSense + Omada), mapa da rede, reservas DHCP e HAProxy.

@@ -336,68 +336,137 @@ class App:
         )
 
     async def network_map(self, _req: web.Request) -> web.Response:
+        """Árvore da rede: pfSense → equipamentos Omada (uplinks e mesh) → portas partilhadas → clientes."""
         d = await self._collect()
         clients = self._merge_clients(d)
-        devices = d["om_devices"]
-        uplinks: list[dict] = []
-        if self.om and devices:
+        topo: dict = {}
+        if self.om:
             try:
-                uplinks = await self.om.uplinks([x["mac"] for x in devices])
+                topo = await self.om.topology()
             except ApiError as err:
-                d["_errors"].append(f"uplinks: {err}")
-        up = {norm_mac(u.get("deviceMac")): u for u in uplinks}
-        nodes: list[dict] = [{"id": "gw", "label": "pfSense", "group": "gateway", "title": self.opts.get("pfsense_url", "")}]
-        edges: list[dict] = []
-        known = {"gw"}
-        for dev in devices:
-            mac = norm_mac(dev["mac"])
-            known.add(mac)
-            nodes.append(
-                {
-                    "id": mac,
-                    "label": dev.get("name") or mac,
-                    "group": "ap" if dev.get("type") == "ap" else ("switch" if dev.get("type") == "switch" else "device"),
-                    "online": dev.get("status") == 1,
-                    "title": f"{dev.get('model', '')} · {dev.get('ip', '')} · fw {dev.get('firmwareVersion', '')}",
-                }
-            )
-        for dev in devices:
-            mac = norm_mac(dev["mac"])
-            u = up.get(mac)
-            parent = norm_mac(u.get("uplinkDeviceMac")) if u else ""
-            if parent and parent in known:
-                edges.append({"from": parent, "to": mac, "label": f"p{u.get('uplinkDevicePort')}", "kind": "uplink"})
+                d["_errors"].append(f"topologia: {err}")
+        devs = {norm_mac(x.get("mac")): x for x in d["om_devices"]}
+        tnodes = {norm_mac(n.get("mac")): n for n in topo.get("topologyNodes") or []}
+        parent_of = {norm_mac(e.get("downLinkMac")): norm_mac(e.get("upLinkMac")) for e in topo.get("topologyEdges") or []}
+        lan = next((n for n in d["nets"] if n["id"] == "lan"), d["nets"][0] if d["nets"] else None)
+        nodes: list[dict] = [
+            {"id": "gw", "parent": None, "kind": "gateway", "label": "pfSense", "sub": lan["gw_ip"] if lan else "", "online": True}
+        ]
+
+        def kind_of(t: str | None) -> str:
+            return {"switch": "switch", "ap": "ap", "omada controller": "controller", "gateway": "gateway"}.get(str(t), "device")
+
+        # porta do switch onde aparece o próprio pfSense (o uplink real do switch)
+        gw_port: dict[str, Any] = {}
+        if lan:
+            for c in clients:
+                if c["ip"] == lan["gw_ip"] and c["link"]["type"] == "cabo":
+                    gw_port[c["link"]["switch_mac"]] = c["link"]["port"]
+        infra: dict[str, dict] = {}
+        for mac in set(devs) | set(tnodes):
+            dv, tn = devs.get(mac, {}), tnodes.get(mac, {})
+            kind = kind_of(tn.get("type") or dv.get("type"))
+            sub = []
+            if kind == "ap":
+                ch = [f"{tn['channel2g']}" if tn.get("channel2g") else None, f"{tn['channel5g']}" if tn.get("channel5g") else None]
+                ch = [x for x in ch if x]
+                if ch:
+                    sub.append("ch " + " / ".join(ch))
+            if tn.get("clientCount") is not None and kind in ("ap", "switch"):
+                sub.append(f"{tn['clientCount']} clientes")
+            wl, wd = tn.get("wirelessUpLink"), tn.get("wiredUpLink")
+            parent = parent_of.get(mac)
+            if wl:
+                link, elabel, rssi = "mesh", f"mesh {wl.get('rssi')} dBm", wl.get("rssi")
+            elif wd:
+                port = (wd.get("upLinkPort") or {}).get("port")
+                link, elabel, rssi = "wired", f"p{port}" if port is not None else "", None
             else:
-                edges.append({"from": "gw", "to": mac, "kind": "uplink", "dashes": not bool(u)})
-        # redes do pfSense que não estão por trás do Omada ficam penduradas no gateway
+                link, elabel, rssi = "wired", "", None
+            if not parent:
+                parent = "gw"
+                if mac in gw_port:
+                    elabel = f"p{gw_port[mac]}"
+                elif not tn:
+                    link = "unknown"
+            infra[mac] = {
+                "id": mac,
+                "parent": parent,
+                "kind": kind,
+                "label": dv.get("name") or tn.get("name") or mac,
+                "sub": " · ".join(sub),
+                "online": (dv.get("status") == 1) if dv else True,
+                "link": link,
+                "edge_label": elabel,
+                "rssi": rssi,
+                "ip": dv.get("ip") or "",
+                "mac": mac,
+                "model": dv.get("model") or tn.get("model") or "",
+                "port": (wd or {}).get("upLinkPort", {}).get("port") if wd else None,
+            }
+        for mac, n in infra.items():
+            if n["parent"] != "gw" and n["parent"] not in infra:
+                n["parent"] = "gw"
+        nodes.extend(infra.values())
+
+        cl_nodes: list[dict] = []
         for c in clients:
-            if not c["online"]:
+            if not c["online"] or c["mac"] in infra:
                 continue
-            nid = "c:" + c["mac"]
-            nodes.append(
-                {
-                    "id": nid,
-                    "label": c["name"] or c["ip"] or c["mac"],
-                    "group": "client",
-                    "wifi": c["link"]["type"] == "wifi",
-                    "signal": c["signal"],
-                    "rssi": c["rssi"],
-                    "title": f"{c['ip']} · {c['mac']} · {c['network']}",
-                }
-            )
+            if lan and c["ip"] == lan["gw_ip"]:
+                continue  # o próprio pfSense já é a raiz
             lk = c["link"]
-            if lk["type"] == "wifi" and lk.get("ap_mac") in known:
-                edges.append({"from": lk["ap_mac"], "to": nid, "kind": "wifi", "label": f"{c['rssi']} dBm" if c["rssi"] is not None else ""})
-            elif lk["type"] == "cabo" and lk.get("switch_mac") in known:
-                edges.append({"from": lk["switch_mac"], "to": nid, "kind": "cabo", "label": f"p{lk.get('port')}" if lk.get("port") else ""})
+            node = {
+                "id": "c:" + c["mac"],
+                "kind": "client",
+                "label": c["name"] or c["vendor"] or c["ip"] or c["mac"],
+                "ip": c["ip"],
+                "mac": c["mac"],
+                "network": c["network"],
+                "vlan": c["vlan"],
+                "online": True,
+                "rssi": c["rssi"],
+                "signal": c["signal"],
+                "reserved": bool(c["reservation"]),
+            }
+            if lk["type"] == "wifi" and lk.get("ap_mac") in infra:
+                node.update(parent=lk["ap_mac"], link="wifi", edge_label=f"{c['rssi']} dBm" if c["rssi"] is not None else "", ssid=lk.get("ssid"))
+            elif lk["type"] == "cabo" and lk.get("switch_mac") in infra:
+                node.update(parent=lk["switch_mac"], link="wired", port=lk.get("port"), edge_label=f"p{lk.get('port')}" if lk.get("port") is not None else "")
             else:
                 netid = "net:" + (c["iface"] or "outras")
-                if netid not in known:
-                    known.add(netid)
-                    nodes.append({"id": netid, "label": c["network"] or "Outras", "group": "network"})
-                    edges.append({"from": "gw", "to": netid, "kind": "network"})
-                edges.append({"from": netid, "to": nid, "kind": "arp", "dashes": True})
-        return web.json_response({"nodes": nodes, "edges": edges, "errors": d["_errors"]})
+                if not any(n["id"] == netid for n in nodes):
+                    nodes.append(
+                        {
+                            "id": netid, "parent": "gw", "kind": "network", "online": True, "link": "wired",
+                            "label": c["network"] or "Outras", "sub": f"VLAN {c['vlan']}" if c["vlan"] else "sem Omada", "edge_label": "",
+                        }
+                    )
+                node.update(parent=netid, link="unknown", edge_label="")
+            cl_nodes.append(node)
+
+        # portas com vários equipamentos = switch não gerido / hipervisor: agrupar num nó intermédio
+        by_port: dict[tuple[str, Any], list[dict]] = {}
+        for n in [*infra.values(), *cl_nodes]:
+            par = infra.get(n.get("parent") or "")
+            if par and par["kind"] == "switch" and n.get("link") == "wired" and n.get("port") is not None:
+                by_port.setdefault((par["id"], n["port"]), []).append(n)
+        for (sw, port), members in by_port.items():
+            if len(members) < 2:
+                continue
+            gid = f"port:{sw}:{port}"
+            shared_gw = gw_port.get(sw) == port
+            nodes.append(
+                {
+                    "id": gid, "parent": sw, "kind": "group", "online": True, "link": "wired", "edge_label": f"p{port}",
+                    "label": f"Porta {port}", "sub": f"{len(members)} ligados" + (" · inclui o pfSense" if shared_gw else ""),
+                }
+            )
+            for m in members:
+                m["parent"] = gid
+                m["edge_label"] = ""
+        nodes.extend(cl_nodes)
+        return web.json_response({"nodes": nodes, "errors": d["_errors"]})
 
     async def dhcp(self, _req: web.Request) -> web.Response:
         pf = self._need_pf()

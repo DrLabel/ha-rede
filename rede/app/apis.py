@@ -196,6 +196,11 @@ class Omada:
         res = await self._req("POST", f"v1/{self._cid}/sites/{site}/devices/uplink-info", body={"deviceMacs": macs})
         return res or []
 
+    async def topology(self) -> dict:
+        """Árvore do Omada (v2): topologyNodes com canais/uplinks e topologyEdges (incluindo mesh)."""
+        site = await self.site()
+        return await self._req("GET", f"v2/{self._cid}/sites/{site}/topology") or {}
+
     async def set_client_name(self, mac: str, name: str) -> None:
         site = await self.site()
         await self._req("PATCH", f"v1/{self._cid}/sites/{site}/clients/{omada_mac(mac)}/name", body={"name": name})

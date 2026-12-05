@@ -267,68 +267,38 @@ $("#d-table").addEventListener("click", async (ev) => {
 });
 
 // ------------------------------------------------------------------ mapa
-let network = null;
-let mapData = null;
+let mapReady = false;
+let mapTimer = null;
+const MAP_EVERY = 30000;
 
 loaders.mapa = async () => {
-  mapData = await api("api/map");
-  showErrors(mapData.errors);
-  drawMap();
+  if (!mapReady) {
+    NetMap.init($("#map"), (n) => {
+      const bits = [n.label, n.ip, n.mac, n.model, n.sub, n.ssid && `${n.ssid} ${n.rssi} dBm`].filter(Boolean);
+      $("#map-info").textContent = bits.join(" · ");
+    });
+    mapReady = true;
+  }
+  const d = await api("api/map");
+  showErrors(d.errors);
+  NetMap.update(d.nodes);
+  $("#m-updated").textContent = "atualizado às " + new Date().toLocaleTimeString("pt-PT");
+  scheduleMap();
 };
 
-function drawMap() {
-  if (!mapData) return;
-  const showClients = $("#m-clients").checked;
-  const showArp = $("#m-arp").checked;
-  const css = getComputedStyle(document.documentElement);
-  const col = (n) => css.getPropertyValue("--" + n).trim();
-  const keep = new Set();
-  const nodes = mapData.nodes.filter((n) => {
-    if (n.group === "client") {
-      if (!showClients) return false;
-      const viaArp = mapData.edges.some((e) => e.to === n.id && e.kind === "arp");
-      if (viaArp && !showArp) return false;
-    }
-    if (n.group === "network" && !showArp) return false;
-    keep.add(n.id);
-    return true;
-  }).map((n) => {
-    const base = { id: n.id, label: n.label, title: n.title };
-    switch (n.group) {
-      case "gateway": return { ...base, shape: "box", color: { background: col("accent"), border: col("accent") }, font: { color: "#fff", size: 16 }, level: 0 };
-      case "switch": return { ...base, shape: "box", color: { background: n.online ? "#5c6bc0" : col("line"), border: "#5c6bc0" }, font: { color: "#fff" }, level: 1 };
-      case "ap": return { ...base, shape: "ellipse", color: { background: n.online ? "#26a69a" : col("line"), border: "#26a69a" }, font: { color: "#fff" }, level: 2, label: "📡 " + n.label };
-      case "network": return { ...base, shape: "box", color: { background: col("line"), border: col("muted") }, font: { color: col("text") }, level: 1 };
-      default: {
-        const c = n.wifi ? col(signalClass(n.rssi)) : col("wired");
-        return { ...base, shape: "dot", size: 8, color: { background: c, border: c }, font: { color: col("text"), size: 11 }, level: 3 };
-      }
-    }
-  });
-  const edges = mapData.edges.filter((e) => keep.has(e.from) && keep.has(e.to)).map((e) => ({
-    from: e.from, to: e.to, label: e.label || undefined, dashes: !!e.dashes,
-    color: { color: e.kind === "uplink" ? col("accent") : col("line") },
-    width: e.kind === "uplink" ? 2 : 1,
-    font: { size: 10, color: col("muted"), strokeWidth: 0 },
-    smooth: false,
-  }));
-  const data = { nodes: new vis.DataSet(nodes), edges: new vis.DataSet(edges) };
-  const options = {
-    layout: showClients ? { improvedLayout: nodes.length < 150 } : { hierarchical: { direction: "UD", sortMethod: "directed", levelSeparation: 110 } },
-    physics: showClients
-      ? { solver: "forceAtlas2Based", forceAtlas2Based: { gravitationalConstant: -60, springLength: 70 }, stabilization: { iterations: 300 } }
-      : false,
-    interaction: { hover: true, tooltipDelay: 150 },
-  };
-  if (network) network.destroy();
-  network = new vis.Network($("#map"), data, options);
-  network.on("click", (p) => {
-    const n = mapData.nodes.find((x) => x.id === p.nodes[0]);
-    $("#map-info").textContent = n ? `${n.label} — ${n.title || ""}` : "";
-  });
+function scheduleMap() {
+  clearTimeout(mapTimer);
+  if (current !== "mapa" || !$("#m-auto").checked) return;
+  mapTimer = setTimeout(async () => {
+    if (current !== "mapa" || document.hidden) { scheduleMap(); return; }
+    try { await loaders.mapa(); } catch (e) { showErrors([e.message]); scheduleMap(); }
+  }, MAP_EVERY);
 }
-$("#m-clients").addEventListener("input", drawMap);
-$("#m-arp").addEventListener("input", drawMap);
+$("#m-auto").addEventListener("input", scheduleMap);
+$("#m-fit").addEventListener("click", () => NetMap.fit());
+$("#m-expand").addEventListener("click", () => NetMap.expandAll());
+$("#m-collapse").addEventListener("click", () => NetMap.collapseClients());
+$("#m-search").addEventListener("input", (ev) => NetMap.search(ev.target.value));
 
 // ------------------------------------------------------------------ HAProxy
 let hap = null;

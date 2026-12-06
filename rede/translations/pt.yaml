@@ -1,10 +1,13 @@
 configuration:
-  pfsense_url:
-    name: URL do pfSense
-    description: Endereço da GUI do pfSense, com a porta (ex. https://192.168.1.1:8443).
-  pfsense_api_key:
-    name: Chave API do pfSense
-    description: Chave do pacote REST API v2 (header X-API-Key).
+  opnsense_url:
+    name: URL do OPNsense
+    description: Endereço da GUI do OPNsense, com a porta (ex. https://192.168.1.1:8443).
+  opnsense_api_key:
+    name: Chave API do OPNsense
+    description: Key da chave API do utilizador criado para o add-on (System → Access → Users).
+  opnsense_api_secret:
+    name: Segredo da chave API do OPNsense
+    description: Secret da mesma chave API.
   omada_url:
     name: URL do Omada Controller
   omada_id:
@@ -15,4 +18,4 @@ configuration:
     name: Client secret da Open API
   verify_ssl:
     name: Verificar certificados SSL
-    description: Desligado por defeito porque o pfSense e o Omada usam certificados próprios.
+    description: Desligado por defeito porque o OPNsense e o Omada usam certificados próprios.

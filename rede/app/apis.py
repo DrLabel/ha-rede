@@ -1,9 +1,10 @@
-"""Clientes das APIs do pfSense (REST API v2, pfrest.org) e do Omada Controller (Open API)."""
+"""Clientes das APIs do OPNsense (API MVC) e do Omada Controller (Open API)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -16,75 +17,140 @@ class ApiError(Exception):
     """Erro devolvido por uma das APIs, com mensagem legível."""
 
 
-class PfSense:
-    def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str, ssl: bool) -> None:
+class OPNsense:
+    """API MVC do OPNsense (autenticação básica com chave e segredo de um utilizador com privilégios limitados)."""
+
+    def __init__(self, session: aiohttp.ClientSession, url: str, key: str, secret: str, ssl: bool) -> None:
         self._s = session
-        self._base = url.rstrip("/") + "/api/v2/"
-        self._headers = {"X-API-Key": api_key}
+        self._base = url.rstrip("/") + "/api/"
+        self._auth = aiohttp.BasicAuth(key, secret)
         self._ssl = ssl
 
-    async def _req(self, method: str, path: str, params: dict | None = None, body: Any = None) -> Any:
-        async with self._s.request(
-            method,
-            self._base + path,
-            params=params,
-            json=body,
-            headers=self._headers,
-            ssl=self._ssl,
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as r:
-            try:
-                data = await r.json(content_type=None)
-            except Exception as err:  # resposta não-JSON (ex. página de login)
-                raise ApiError(f"pfSense {method} {path}: HTTP {r.status}, resposta inválida") from err
-        if not isinstance(data, dict) or data.get("code") != 200:
-            msg = data.get("message") if isinstance(data, dict) else str(data)
-            raise ApiError(f"pfSense {method} {path}: {msg or 'erro desconhecido'}")
-        return data.get("data")
+    async def _req(self, method: str, path: str, body: Any = None) -> Any:
+        kw: dict[str, Any] = {}
+        if method == "POST":
+            kw["json"] = body if body is not None else {}
+        try:
+            async with self._s.request(
+                method,
+                self._base + path,
+                auth=self._auth,
+                ssl=self._ssl,
+                timeout=aiohttp.ClientTimeout(total=60),
+                **kw,
+            ) as r:
+                try:
+                    data = await r.json(content_type=None)
+                except Exception as err:  # resposta não-JSON (ex. página de login)
+                    raise ApiError(f"OPNsense {method} {path}: HTTP {r.status}, resposta inválida") from err
+                status = r.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise ApiError(f"OPNsense {method} {path}: sem ligação ({err.__class__.__name__})") from err
+        if status == 403:
+            raise ApiError(f"OPNsense {method} {path}: sem permissão (privilégios do utilizador da API)")
+        if status != 200:
+            msg = data.get("message") or data.get("errorMessage") if isinstance(data, dict) else None
+            raise ApiError(f"OPNsense {method} {path}: HTTP {status} {msg or ''}".strip())
+        if isinstance(data, dict) and data.get("result") == "failed":
+            val = data.get("validations") or {}
+            det = "; ".join(f"{k.split('.')[-1]}: {v}" for k, v in val.items()) if isinstance(val, dict) else str(val)
+            raise ApiError(f"OPNsense {method} {path}: {det or 'falhou'}")
+        return data
 
-    async def get(self, path: str, **params: Any) -> Any:
-        return await self._req("GET", path, params={k: str(v) for k, v in params.items()} or None)
+    async def get(self, path: str) -> Any:
+        return await self._req("GET", path)
 
-    async def post(self, path: str, body: dict) -> Any:
-        return await self._req("POST", path, body=body)
+    async def post(self, path: str, body: dict | None = None) -> Any:
+        return await self._req("POST", path, body)
 
-    async def patch(self, path: str, body: dict) -> Any:
-        return await self._req("PATCH", path, body=body)
+    async def _rows(self, path: str) -> list[dict]:
+        sep = "&" if "?" in path else "?"
+        data = await self.get(f"{path}{sep}rowCount=-1")
+        if not isinstance(data, dict):
+            return []
+        return data.get("rows") or []
 
-    async def delete(self, path: str, **params: Any) -> Any:
-        return await self._req("DELETE", path, params={k: str(v) for k, v in params.items()})
+    async def _add(self, path: str, body: dict) -> str:
+        res = await self.post(path, body)
+        uuid = res.get("uuid") if isinstance(res, dict) else None
+        if not uuid:
+            raise ApiError(f"OPNsense POST {path}: não devolveu uuid")
+        return uuid
 
     # --- leitura ---------------------------------------------------------
     async def interfaces(self) -> list[dict]:
-        return await self.get("interfaces")
+        """Interfaces atribuídas (lan, optN…) com IPv4 e tag VLAN."""
+        data = await self.get("interfaces/overview/interfaces_info")
+        rows = data.get("rows") if isinstance(data, dict) else data
+        return [r for r in rows or [] if r.get("identifier")]
 
-    async def vlans(self) -> list[dict]:
-        return await self.get("interface/vlans")
+    async def gateways(self) -> list[dict]:
+        return await self._rows("routing/settings/search_gateway")
 
     async def leases(self) -> list[dict]:
-        return await self.get("status/dhcp_server/leases")
+        return await self._rows("kea/leases4/search")
 
     async def arp(self) -> list[dict]:
-        return await self.get("diagnostics/arp_table")
+        data = await self.get("diagnostics/interface/get_arp")
+        return data if isinstance(data, list) else []
 
-    async def dhcp_servers(self) -> list[dict]:
-        return await self.get("services/dhcp_servers")
+    async def subnets(self) -> list[dict]:
+        return await self._rows("kea/dhcpv4/search_subnet")
 
-    async def static_mappings(self, iface: str) -> list[dict]:
-        return await self.get("services/dhcp_server/static_mappings", parent_id=iface, limit=0)
+    async def dhcp_enabled(self) -> bool:
+        data = await self.get("kea/dhcpv4/get")
+        return str(((data or {}).get("dhcpv4") or {}).get("general", {}).get("enabled")) == "1"
 
-    async def haproxy_frontends(self) -> list[dict]:
-        return await self.get("services/haproxy/frontends")
+    async def reservations(self) -> list[dict]:
+        return await self._rows("kea/dhcpv4/search_reservation")
 
-    async def haproxy_backends(self) -> list[dict]:
-        return await self.get("services/haproxy/backends")
+    async def haproxy(self) -> dict[str, list[dict]]:
+        keys = ("frontends", "backends", "servers", "acls", "actions")
+        res = await asyncio.gather(*(self._rows(f"haproxy/settings/search_{k}") for k in keys))
+        return dict(zip(keys, res))
 
-    # --- escrita ---------------------------------------------------------
+    # --- escrita: DHCP (Kea) ------------------------------------------------
+    async def add_reservation(self, fields: dict) -> str:
+        return await self._add("kea/dhcpv4/add_reservation", {"reservation": fields})
+
+    async def set_reservation(self, uuid: str, fields: dict) -> None:
+        await self.post(f"kea/dhcpv4/set_reservation/{uuid}", {"reservation": fields})
+
+    async def del_reservation(self, uuid: str) -> None:
+        await self.post(f"kea/dhcpv4/del_reservation/{uuid}")
+
+    async def _reconfigure(self, path: str) -> None:
+        res = await self.post(path)
+        st = str((res or {}).get("status") or "").strip().lower() if isinstance(res, dict) else ""
+        if st != "ok":
+            raise ApiError(f"OPNsense {path}: o serviço não aplicou ({res})")
+
     async def dhcp_apply(self) -> None:
-        await self.post("services/dhcp_server/apply", {})
+        await self._reconfigure("kea/service/reconfigure")
+
+    # --- escrita: HAProxy ---------------------------------------------------
+    async def hap_add(self, kind: str, fields: dict) -> str:
+        return await self._add(f"haproxy/settings/add_{kind}", {kind: fields})
+
+    async def hap_set(self, kind: str, uuid: str, fields: dict) -> None:
+        await self.post(f"haproxy/settings/set_{kind}/{uuid}", {kind: fields})
+
+    async def hap_del(self, kind: str, uuid: str) -> None:
+        await self.post(f"haproxy/settings/del_{kind}/{uuid}")
+
+    async def haproxy_test(self) -> None:
+        """configtest: regenera o ficheiro e corre haproxy -c. Sem saída = válido; só NOTICE/WARNING é aceite."""
+        test = await self.get("haproxy/service/configtest")
+        if not isinstance(test, dict) or "result" not in test:
+            raise ApiError(f"HAProxy: teste da configuração sem resposta ({test})")
+        bad = [ln for ln in str(test["result"]).splitlines() if ln.strip() and not re.match(r"\[(NOTICE|WARNING)\]", ln.strip())]
+        if bad:
+            raise ApiError("HAProxy recusou a configuração: " + " ".join(" ".join(bad).split())[:400])
 
     async def haproxy_apply(self) -> None:
-        await self.post("services/haproxy/apply", {})
+        """Testa a configuração antes de a aplicar: um erro não pode derrubar o HAProxy."""
+        await self.haproxy_test()
+        await self._reconfigure("haproxy/service/reconfigure")
 
 
 class Omada:
@@ -223,7 +289,7 @@ class Omada:
 
 
 def norm_mac(mac: str | None) -> str:
-    """MAC em minúsculas separado por ':' (formato do pfSense)."""
+    """MAC em minúsculas separado por ':' (formato do OPNsense)."""
     if not mac:
         return ""
     return mac.strip().lower().replace("-", ":")

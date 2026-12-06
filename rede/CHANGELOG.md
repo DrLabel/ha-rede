@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- **O add-on passa a falar com o OPNsense em vez do pfSense** (API MVC, autenticação com chave e segredo).
+  - Clientes e mapa: leases do Kea DHCP e tabela ARP do OPNsense.
+  - Reservas DHCP: reservas do Kea, por rede (subnet); aplicar reconfigura o Kea.
+  - HAProxy: modelo do plugin os-haproxy (servidores, backends, ACLs e ações ligadas por UUID). Publicar um
+    domínio cria servidor + backend + ACL `hdr` + ação `use_backend` e junta a ação ao frontend; remover desfaz.
+    A configuração é testada (configtest) antes de aplicar.
+  - Serviços com uma ACL de origem só de redes privadas aparecem como **LAN**, mesmo num frontend público.
+- BREAKING CHANGE: as opções `pfsense_url` e `pfsense_api_key` são substituídas por `opnsense_url`,
+  `opnsense_api_key` e `opnsense_api_secret`. O pfSense deixa de ser suportado (usar a 0.3.0).
+
 ## 0.3.0
 
 - Clientes Wi-Fi: botão **Wi-Fi** na tabela e no mapa (ao clicar no cliente) para:

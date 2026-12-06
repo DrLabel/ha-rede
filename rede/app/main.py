@@ -1,4 +1,4 @@
-"""Add-on Rede: interface única para o pfSense e o Omada (ingress do Home Assistant)."""
+"""Add-on Rede: interface única para o OPNsense e o Omada (ingress do Home Assistant)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any
 
 from aiohttp import ClientSession, TCPConnector, web
 
-from apis import ApiError, Omada, PfSense, norm_mac
+from apis import ApiError, Omada, OPNsense, norm_mac
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 _LOGGER = logging.getLogger("rede")
@@ -29,6 +29,7 @@ MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 FQDN_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 # ---------------------------------------------------------------- utilidades
@@ -36,29 +37,103 @@ def _looks_like_mac(s: str | None) -> bool:
     return bool(s) and bool(re.fullmatch(r"([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}", s.strip()))
 
 
-def _iface_networks(interfaces: list[dict], vlans: list[dict]) -> list[dict]:
-    """Redes IPv4 de cada interface do pfSense, com a tag VLAN se existir."""
-    tags = {v.get("vlanif"): v.get("tag") for v in vlans}
+def _iface_networks(interfaces: list[dict], gateways: list[dict]) -> list[dict]:
+    """Redes IPv4 locais do OPNsense, com a tag VLAN.
+
+    Ficam de fora as interfaces de saída: endereço por DHCP/PPPoE ou com uma gateway dinâmica ou upstream
+    (WAN, IPTV…). Uma gateway estática numa LAN (rota para outra rede) não a tira da lista.
+    """
+    wan = {g.get("interface") for g in gateways if g.get("dynamic") or g.get("upstream") or str(g.get("defaultgw")) in ("1", "True")}
     out = []
     for i in interfaces:
-        ip, sub = i.get("ipaddr"), i.get("subnet")
-        if not ip or not sub or not re.fullmatch(r"[\d.]+", str(ip)):
+        ident = i.get("identifier")
+        cfg = i.get("config") if isinstance(i.get("config"), dict) else {}
+        cfg_ip = str(cfg.get("ipaddr") or "")
+        dynamic = bool(cfg_ip) and not re.fullmatch(r"[\d.]+", cfg_ip)
+        if not ident or ident in wan or dynamic or str(i.get("device") or "").startswith("lo"):
             continue
+        for a in i.get("ipv4") or []:
+            addr = str(a.get("ipaddr") or "")
+            if "/" not in addr and a.get("subnetbits"):
+                addr = f"{addr}/{a['subnetbits']}"
+            try:
+                ifa = ipaddress.ip_interface(addr)
+            except ValueError:
+                continue
+            out.append(
+                {
+                    "id": ident,
+                    "descr": i.get("description") or ident,
+                    "if": i.get("device"),
+                    "vlan": i.get("vlan_tag") or None,
+                    "net": ifa.network,
+                    "gw_ip": str(ifa.ip),
+                }
+            )
+            break
+    return out
+
+
+def _pool_ranges(pools: str | None) -> list[tuple[str, str]]:
+    """Pools do Kea ("a-b" ou "rede/prefixo", separados por vírgula ou linha) como [(início, fim)]."""
+    out = []
+    for p in re.split(r"[,\n]+", pools or ""):
+        p = p.strip()
+        if "-" in p:
+            a, b = (x.strip() for x in p.split("-", 1))
+            out.append((a, b))
+        elif "/" in p:
+            try:
+                n = ipaddress.ip_network(p, strict=False)
+                out.append((str(n.network_address + 1), str(n.broadcast_address - 1)))
+            except ValueError:
+                pass
+    return out
+
+
+def _in_pools(ip: str, pools: list[tuple[str, str]]) -> tuple[str, str] | None:
+    try:
+        a = ipaddress.ip_address(ip)
+        for f, t in pools:
+            if ipaddress.ip_address(f) <= a <= ipaddress.ip_address(t):
+                return f, t
+    except ValueError:
+        return None
+    return None
+
+
+def _dhcp_view(subnets: list[dict], reservations: list[dict], nets: list[dict], enabled: bool) -> tuple[list[dict], dict[str, list[dict]]]:
+    """Subnets e reservas do Kea, por interface (o id de cada "servidor" é o da interface, ex. lan)."""
+    servers: list[dict] = []
+    static: dict[str, list[dict]] = {}
+    by_uuid: dict[str, dict] = {}
+    for sub in subnets:
         try:
-            net = ipaddress.ip_network(f"{ip}/{sub}", strict=False)
+            snet = ipaddress.ip_network(str(sub.get("subnet")), strict=False)
         except ValueError:
             continue
-        out.append(
+        n = next((x for x in nets if x["net"] == snet), None)
+        sid = n["id"] if n else str(snet)
+        pools = _pool_ranges(sub.get("pools"))
+        rf, rt = pools[0] if pools else ("", "")
+        srv = {"id": sid, "uuid": sub.get("uuid"), "net": snet, "pools": pools, "range_from": rf, "range_to": rt, "enable": enabled}
+        servers.append(srv)
+        by_uuid[str(sub.get("uuid"))] = srv
+        static.setdefault(sid, [])
+    for r in reservations:
+        srv = by_uuid.get(str(r.get("subnet")))
+        if not srv:
+            continue
+        static[srv["id"]].append(
             {
-                "id": i.get("id"),
-                "descr": i.get("descr") or i.get("id"),
-                "if": i.get("if"),
-                "vlan": tags.get(i.get("if")),
-                "net": net,
-                "gw_ip": ip,
+                "id": r.get("uuid"),
+                "mac": r.get("hw_address") or "",
+                "ipaddr": r.get("ip_address") or "",
+                "hostname": r.get("hostname") or "",
+                "descr": r.get("description") or "",
             }
         )
-    return out
+    return servers, static
 
 
 def _net_for_ip(nets: list[dict], ip: str | None) -> dict | None:
@@ -106,38 +181,121 @@ async def _body(req: web.Request) -> dict:
     return data
 
 
-def _frontend_public(f: dict, nets: list[dict]) -> bool:
-    """Pública, exceto se TODOS os endereços forem de interfaces locais conhecidas, localhost ou IPs dessas redes."""
-    local_ids = {n["id"] for n in nets}
-    addrs = f.get("a_extaddr") or []
-    if not addrs:
+def _ids(v: Any) -> list[str]:
+    return [x for x in str(v or "").split(",") if x]
+
+
+def _bind_public(binds: list[str], nets: list[dict]) -> bool:
+    """Pública, exceto se TODOS os endereços de escuta forem localhost ou IPs das redes locais."""
+    if not binds:
         return True
-    for a in addrs:
-        ext = str(a.get("extaddr") or "").lower()
-        if ext.startswith("localhost"):
+    for b in binds:
+        host = b.rsplit(":", 1)[0].strip("[]") if b.count(":") == 1 or b.startswith("[") else b
+        if host in ("127.0.0.1", "::1", "localhost"):
             continue
-        m = re.fullmatch(r"(.+)_ipv[46]", ext)
-        if m and m.group(1) in local_ids:
-            continue
-        if ext == "custom" and _net_for_ip(nets, str(a.get("extaddr_custom") or "").strip()):
+        if _net_for_ip(nets, host):
             continue
         return True
     return False
+
+
+def _src_local(acl: dict) -> bool:
+    """ACL "src" que só deixa passar redes privadas (o serviço não fica acessível da Internet)."""
+    if acl.get("expression") != "src" or str(acl.get("negate")) == "1":
+        return False
+    nets = [x for x in re.split(r"[\s,]+", str(acl.get("src") or "")) if x]
+    try:
+        return bool(nets) and all(ipaddress.ip_network(x, strict=False).is_private for x in nets)
+    except ValueError:
+        return False
+
+
+def _hap_view(h: dict[str, list[dict]], nets: list[dict]) -> dict[str, list[dict]]:
+    """HAProxy do OPNsense (objetos ligados por UUID) no formato da interface."""
+    servers = {x["uuid"]: x for x in h["servers"]}
+    backends = {x["uuid"]: x for x in h["backends"]}
+    acls = {x["uuid"]: x for x in h["acls"]}
+    actions = {x["uuid"]: x for x in h["actions"]}
+    be_out = []
+    for b in h["backends"]:
+        svs = []
+        for sid in _ids(b.get("linkedServers")):
+            sv = servers.get(sid)
+            if not sv:
+                continue
+            svs.append(
+                {
+                    "id": sid,
+                    "name": sv.get("name"),
+                    "address": sv.get("address"),
+                    "port": sv.get("port"),
+                    "ssl": str(sv.get("ssl")) == "1",
+                    "status": "disabled" if str(sv.get("enabled")) != "1" else (sv.get("mode") or "active"),
+                }
+            )
+        be_out.append(
+            {"id": b["uuid"], "name": b.get("name"), "check_type": "check" if str(b.get("healthCheckEnabled")) == "1" else "none", "servers": svs}
+        )
+    fe_out: list[dict] = []
+    services: list[dict] = []
+    for f in h["frontends"]:
+        binds = [x for x in re.split(r"[,\s]+", str(f.get("bind") or "")) if x]
+        public = _bind_public(binds, nets)
+        status = "active" if str(f.get("enabled")) == "1" else "disabled"
+        ssl = str(f.get("ssl_enabled")) == "1"
+        dbe = backends.get(str(f.get("defaultBackend") or ""))
+        fe_out.append(
+            {
+                "id": f["uuid"],
+                "name": f.get("name"),
+                "status": status,
+                "type": f.get("mode"),
+                "addresses": [x + (" (SSL)" if ssl else "") for x in binds],
+                "default_backend": dbe.get("name") if dbe else "",
+                "public": public,
+            }
+        )
+        for aid in _ids(f.get("linkedActions")):
+            act = actions.get(aid)
+            if not act or act.get("type") != "use_backend":
+                continue
+            linked = [acls[x] for x in _ids(act.get("linkedAcls")) if x in acls]
+            host_acl = next((a for a in linked if str(a.get("expression") or "").startswith("hdr")), linked[0] if linked else {})
+            expr = str(host_acl.get("expression") or "")
+            # só "local" se a condição for AND (todas as ACLs têm de bater) e uma delas limitar a origem à rede privada
+            local = act.get("testType", "if") == "if" and (act.get("operator") or "and") == "and" and any(_src_local(a) for a in linked)
+            be = backends.get(str(act.get("use_backend") or ""))
+            services.append(
+                {
+                    "frontend_id": f["uuid"],
+                    "frontend": f.get("name"),
+                    "frontend_status": status if str(act.get("enabled")) == "1" else "disabled",
+                    "public": public and not local,
+                    "action_id": aid,
+                    "acl": host_acl.get("name"),
+                    "match": expr,
+                    "host": host_acl.get(expr, "") if expr else "",
+                    "backend": be.get("name") if be else "",
+                }
+            )
+    return {"frontends": fe_out, "backends": be_out, "services": services}
 
 
 class App:
     def __init__(self, opts: dict) -> None:
         self.opts = opts
         self.session: ClientSession | None = None
-        self.pf: PfSense | None = None
+        self.fw: OPNsense | None = None
         self.om: Omada | None = None
         self._write_lock = asyncio.Lock()
 
     async def start(self, _app: web.Application) -> None:
         ssl = bool(self.opts.get("verify_ssl", False))
         self.session = ClientSession(connector=TCPConnector(limit=20))
-        if self.opts.get("pfsense_api_key"):
-            self.pf = PfSense(self.session, self.opts["pfsense_url"], self.opts["pfsense_api_key"], ssl)
+        if self.opts.get("opnsense_api_key") and self.opts.get("opnsense_api_secret"):
+            self.fw = OPNsense(
+                self.session, self.opts["opnsense_url"], self.opts["opnsense_api_key"], self.opts["opnsense_api_secret"], ssl
+            )
         if self.opts.get("omada_client_id"):
             self.om = Omada(
                 self.session,
@@ -152,36 +310,34 @@ class App:
         if self.session:
             await self.session.close()
 
-    def _need_pf(self) -> PfSense:
-        if not self.pf:
-            raise web.HTTPServiceUnavailable(text=json.dumps({"error": "pfSense não configurado"}), content_type="application/json")
-        return self.pf
+    def _need_fw(self) -> OPNsense:
+        if not self.fw:
+            raise web.HTTPServiceUnavailable(text=json.dumps({"error": "OPNsense não configurado"}), content_type="application/json")
+        return self.fw
 
     # ------------------------------------------------------------ recolha
     async def _collect(self) -> dict[str, Any]:
-        pf, om = self.pf, self.om
+        fw, om = self.fw, self.om
         coros: dict[str, Any] = {}
-        if pf:
+        if fw:
             coros.update(
-                interfaces=pf.interfaces(),
-                vlans=pf.vlans(),
-                leases=pf.leases(),
-                arp=pf.arp(),
-                dhcp_servers=pf.dhcp_servers(),
+                interfaces=fw.interfaces(),
+                gateways=fw.gateways(),
+                leases=fw.leases(),
+                arp=fw.arp(),
+                subnets=fw.subnets(),
+                reservations=fw.reservations(),
+                dhcp_enabled=fw.dhcp_enabled(),
             )
         if om:
             coros.update(om_clients=om.clients(), om_devices=om.devices())
         data = await _gather(**coros)
-        for k in ("interfaces", "vlans", "leases", "arp", "dhcp_servers", "om_clients", "om_devices"):
+        for k in ("interfaces", "gateways", "leases", "arp", "subnets", "reservations", "om_clients", "om_devices"):
             data.setdefault(k, [])
-        # reservas de todas as interfaces com DHCP
-        if pf and data["dhcp_servers"]:
-            maps = await _gather(**{s["id"]: pf.static_mappings(s["id"]) for s in data["dhcp_servers"]})
-            data["_errors"] += maps.pop("_errors")
-            data["static"] = maps
-        else:
-            data["static"] = {}
-        data["nets"] = _iface_networks(data["interfaces"], data["vlans"])
+        data["nets"] = _iface_networks(data["interfaces"], data["gateways"])
+        data["dhcp_servers"], data["static"] = _dhcp_view(
+            data["subnets"], data["reservations"], data["nets"], data["dhcp_enabled"] if isinstance(data.get("dhcp_enabled"), bool) else True
+        )
         return data
 
     def _merge_clients(self, d: dict[str, Any]) -> list[dict]:
@@ -208,27 +364,27 @@ class App:
                 }
                 r["sources"].append("reserva")
         for le in d["leases"]:
-            if not le.get("mac"):
+            if not le.get("hwaddr") or not MAC_RE.match(norm_mac(le.get("hwaddr"))):
                 continue
-            r = rec(le["mac"])
+            r = rec(le["hwaddr"])
             r["lease"] = {
-                "ip": le.get("ip"),
+                "ip": le.get("address"),
                 "hostname": le.get("hostname") or "",
-                "descr": le.get("descr") or "",
-                "status": le.get("active_status"),
-                "online": le.get("online_status"),
-                "iface": le.get("if"),
+                "descr": "",
+                "status": le.get("lease_type"),
+                "online": None,  # o Kea não sabe se o cliente está ligado: vem da ARP
+                "iface": le.get("if_name"),
             }
             r["sources"].append("dhcp")
         for a in d["arp"]:
-            mac = a.get("mac_address")
-            if not mac or a.get("permanent") or not MAC_RE.match(norm_mac(mac)):
-                # entradas permanentes = interfaces do próprio pfSense
+            mac = a.get("mac")
+            if not mac or a.get("permanent") or a.get("expired") or not MAC_RE.match(norm_mac(mac)):
+                # entradas permanentes = interfaces do próprio OPNsense
                 continue
             r = rec(mac)
             r["arp"] = {
-                "ip": a.get("ip_address"),
-                "iface": a.get("interface"),
+                "ip": a.get("ip"),
+                "iface": a.get("intf_description") or a.get("intf"),
                 "hostname": a.get("hostname") if a.get("hostname") not in ("?", None) else "",
                 "permanent": a.get("permanent"),
             }
@@ -284,7 +440,7 @@ class App:
             )
             net = _net_for_ip(nets, ip)
             if not net and not om and not le and not res:
-                # só ARP e fora das redes locais: router do ISP, IPTV, IP da WAN do próprio pfSense
+                # só ARP e fora das redes locais: router do ISP, IPTV, IP da WAN do próprio OPNsense
                 continue
             online = bool(
                 (om and om.get("active"))
@@ -337,7 +493,7 @@ class App:
         )
 
     async def network_map(self, _req: web.Request) -> web.Response:
-        """Árvore da rede: pfSense → equipamentos Omada (uplinks e mesh) → portas partilhadas → clientes."""
+        """Árvore da rede: OPNsense → equipamentos Omada (uplinks e mesh) → portas partilhadas → clientes."""
         d = await self._collect()
         clients = self._merge_clients(d)
         topo: dict = {}
@@ -345,20 +501,20 @@ class App:
         if self.om and not omada_failed:
             try:
                 topo = await self.om.topology() or {}
-            except Exception as err:  # noqa: BLE001 — Omada em baixo: mapa só com o pfSense
+            except Exception as err:  # noqa: BLE001 — Omada em baixo: mapa só com o OPNsense
                 d["_errors"].append(f"topologia: {err}")
         devs = {norm_mac(x.get("mac")): x for x in d["om_devices"]}
         tnodes = {norm_mac(n.get("mac")): n for n in topo.get("topologyNodes") or []}
         parent_of = {norm_mac(e.get("downLinkMac")): norm_mac(e.get("upLinkMac")) for e in topo.get("topologyEdges") or []}
         lan = next((n for n in d["nets"] if n["id"] == "lan"), d["nets"][0] if d["nets"] else None)
         nodes: list[dict] = [
-            {"id": "gw", "parent": None, "kind": "gateway", "label": "pfSense", "sub": lan["gw_ip"] if lan else "", "online": True}
+            {"id": "gw", "parent": None, "kind": "gateway", "label": "OPNsense", "sub": lan["gw_ip"] if lan else "", "online": True}
         ]
 
         def kind_of(t: str | None) -> str:
             return {"switch": "switch", "ap": "ap", "omada controller": "controller", "gateway": "gateway"}.get(str(t), "device")
 
-        # porta do switch onde aparece o próprio pfSense (o uplink real do switch)
+        # porta do switch onde aparece o próprio OPNsense (o uplink real do switch)
         gw_port: dict[str, Any] = {}
         if lan:
             for c in clients:
@@ -426,7 +582,7 @@ class App:
             if not c["online"] or c["mac"] in infra:
                 continue
             if lan and c["ip"] == lan["gw_ip"]:
-                continue  # o próprio pfSense já é a raiz
+                continue  # o próprio OPNsense já é a raiz
             lk = c["link"]
             node = {
                 "id": "c:" + c["mac"],
@@ -472,7 +628,7 @@ class App:
             nodes.append(
                 {
                     "id": gid, "parent": sw, "kind": "group", "online": True, "link": "wired", "edge_label": f"p{port}",
-                    "label": f"Porta {port}", "sub": f"{len(members)} ligados" + (" · inclui o pfSense" if shared_gw else ""),
+                    "label": f"Porta {port}", "sub": f"{len(members)} ligados" + (" · inclui o OPNsense" if shared_gw else ""),
                 }
             )
             for m in members:
@@ -482,7 +638,7 @@ class App:
         return web.json_response({"nodes": nodes, "errors": d["_errors"]})
 
     async def dhcp(self, _req: web.Request) -> web.Response:
-        pf = self._need_pf()
+        self._need_fw()
         d = await self._collect()
         clients = {c["mac"]: c for c in self._merge_clients(d)}
         servers = []
@@ -507,7 +663,7 @@ class App:
                 {
                     "id": s["id"],
                     "descr": net["descr"] if net else s["id"],
-                    "net": str(net["net"]) if net else "",
+                    "net": str(s["net"]),
                     "vlan": net["vlan"] if net else None,
                     "enable": s.get("enable"),
                     "range_from": s.get("range_from"),
@@ -515,7 +671,6 @@ class App:
                     "mappings": maps,
                 }
             )
-        del pf
         return web.json_response({"servers": servers, "errors": d["_errors"]})
 
     def _validate_mapping(self, body: dict, nets: list[dict]) -> dict:
@@ -534,34 +689,41 @@ class App:
         except ValueError:
             raise web.HTTPBadRequest(text=json.dumps({"error": "IP inválido"}), content_type="application/json") from None
         if a not in net["net"] or a in (net["net"].network_address, net["net"].broadcast_address) or ip == net["gw_ip"]:
-            raise web.HTTPBadRequest(text=json.dumps({"error": f"O IP tem de estar na rede {net['net']} e não ser o do pfSense"}), content_type="application/json")
+            raise web.HTTPBadRequest(text=json.dumps({"error": f"O IP tem de estar na rede {net['net']} e não ser o do OPNsense"}), content_type="application/json")
         if hostname and not HOSTNAME_RE.match(hostname):
             raise web.HTTPBadRequest(text=json.dumps({"error": "Hostname só pode ter letras, números e '-'"}), content_type="application/json")
         if len(descr) > 200:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Descrição demasiado longa"}), content_type="application/json")
-        return {"parent_id": iface, "mac": mac, "ipaddr": ip, "hostname": hostname, "descr": descr}
+        return {"iface": iface, "mac": mac, "ipaddr": ip, "hostname": hostname, "descr": descr}
+
+    async def _dhcp_state(self, fw: OPNsense) -> tuple[list[dict], list[dict], dict[str, list[dict]]]:
+        """Leituras diretas para uma escrita: um erro de leitura aborta (não pode saltar as verificações)."""
+        interfaces, gateways, subnets, reservations = await asyncio.gather(
+            fw.interfaces(), fw.gateways(), fw.subnets(), fw.reservations()
+        )
+        nets = _iface_networks(interfaces, gateways)
+        servers, static = _dhcp_view(subnets, reservations, nets, True)
+        return nets, servers, static
 
     async def dhcp_save(self, req: web.Request) -> web.Response:
-        pf = self._need_pf()
+        fw = self._need_fw()
         body = await _body(req)
         iface = str(body.get("iface") or "")
         async with self._write_lock:
-            # leituras diretas: numa escrita, um erro de leitura aborta (não pode saltar as verificações)
-            interfaces, vlans, servers, existing = await asyncio.gather(
-                pf.interfaces(), pf.vlans(), pf.dhcp_servers(), pf.static_mappings(iface)
-            )
-            m = self._validate_mapping(body, _iface_networks(interfaces, vlans))
-            srv = next((x for x in servers if x.get("id") == iface), None)
-            if srv and srv.get("range_from") and srv.get("range_to"):
-                try:
-                    a = ipaddress.ip_address(m["ipaddr"])
-                    if ipaddress.ip_address(srv["range_from"]) <= a <= ipaddress.ip_address(srv["range_to"]):
-                        _fail(web.HTTPBadRequest, f"{m['ipaddr']} está dentro do pool dinâmico ({srv['range_from']} – {srv['range_to']}); escolhe um IP fora do pool")
-                except ValueError:
-                    pass
+            nets, servers, static = await self._dhcp_state(fw)
+            m = self._validate_mapping(body, nets)
+            srv = next((x for x in servers if x["id"] == iface), None)
+            if not srv:
+                _fail(web.HTTPBadRequest, f"A rede {iface} não tem DHCP (Kea) configurado")
+            hit = _in_pools(m["ipaddr"], srv.get("pools") or [])
+            if hit:
+                _fail(web.HTTPBadRequest, f"{m['ipaddr']} está dentro do pool dinâmico ({hit[0]} – {hit[1]}); escolhe um IP fora do pool")
+            existing = static.get(iface, [])
             mid = body.get("id")
             if mid is not None:
-                mid = int(mid)
+                mid = str(mid)
+                if not UUID_RE.match(mid):
+                    _fail(web.HTTPBadRequest, "Identificador de reserva inválido")
                 if body.get("orig_iface") and body["orig_iface"] != iface:
                     _fail(web.HTTPBadRequest, "Não é possível mudar a rede de uma reserva; apaga-a e cria outra")
                 orig = norm_mac(body.get("orig_mac"))
@@ -575,11 +737,18 @@ class App:
                     _fail(web.HTTPConflict, f"Já existe uma reserva para {m['mac']} ({e.get('ipaddr')})")
                 if e.get("ipaddr") == m["ipaddr"]:
                     _fail(web.HTTPConflict, f"O IP {m['ipaddr']} já está reservado para {e.get('descr') or e.get('hostname') or e.get('mac')}")
+            fields = {
+                "subnet": srv["uuid"],
+                "ip_address": m["ipaddr"],
+                "hw_address": m["mac"],
+                "hostname": m["hostname"],
+                "description": m["descr"],
+            }
             if mid is None:
-                await pf.post("services/dhcp_server/static_mapping", m)
+                await fw.add_reservation(fields)
             else:
-                await pf.patch("services/dhcp_server/static_mapping", {**m, "id": mid})
-            await pf.dhcp_apply()
+                await fw.set_reservation(mid, fields)
+            await fw.dhcp_apply()
             omada_msg = None
             if body.get("omada_name") and self.om and (m["descr"] or m["hostname"]):
                 try:
@@ -590,17 +759,17 @@ class App:
         return web.json_response({"ok": True, "omada": omada_msg})
 
     async def dhcp_delete(self, req: web.Request) -> web.Response:
-        pf = self._need_pf()
+        fw = self._need_fw()
         iface = req.query.get("iface", "")
         mac = norm_mac(req.query.get("mac"))
         ip = req.query.get("ip", "")
         async with self._write_lock:
-            maps = await pf.static_mappings(iface)
-            found = [e for e in maps if norm_mac(e.get("mac")) == mac and (e.get("ipaddr") or "") == ip]
+            _nets, _servers, static = await self._dhcp_state(fw)
+            found = [e for e in static.get(iface, []) if norm_mac(e.get("mac")) == mac and (e.get("ipaddr") or "") == ip]
             if len(found) != 1:
-                _fail(web.HTTPNotFound if not found else web.HTTPConflict, "Reserva não encontrada" if not found else "Há reservas repetidas com este MAC e IP; apaga no pfSense")
-            await pf.delete("services/dhcp_server/static_mapping", parent_id=iface, id=found[0]["id"])
-            await pf.dhcp_apply()
+                _fail(web.HTTPNotFound if not found else web.HTTPConflict, "Reserva não encontrada" if not found else "Há reservas repetidas com este MAC e IP; apaga no OPNsense")
+            await fw.del_reservation(found[0]["id"])
+            await fw.dhcp_apply()
         return web.json_response({"ok": True})
 
     async def omada_name(self, req: web.Request) -> web.Response:
@@ -735,72 +904,39 @@ class App:
         except Exception:  # noqa: BLE001
             return False
 
+    async def _hap_state(self, fw: OPNsense) -> tuple[dict[str, list[dict]], dict[str, list[dict]], list[dict]]:
+        raw, interfaces, gateways = await asyncio.gather(fw.haproxy(), fw.interfaces(), fw.gateways())
+        nets = _iface_networks(interfaces, gateways)
+        return raw, _hap_view(raw, nets), nets
+
     async def haproxy(self, _req: web.Request) -> web.Response:
-        pf = self._need_pf()
-        fe, be, interfaces, vlans = await asyncio.gather(pf.haproxy_frontends(), pf.haproxy_backends(), pf.interfaces(), pf.vlans())
-        nets = _iface_networks(interfaces, vlans)
+        fw = self._need_fw()
+        _raw, view, _nets = await self._hap_state(fw)
         checks: dict[tuple[str, str], Any] = {}
-        for b in be:
-            for s in b.get("servers") or []:
+        for b in view["backends"]:
+            for s in b["servers"]:
                 checks[(s.get("address"), s.get("port"))] = None
         res = await asyncio.gather(*(self._tcp_check(h, p) for h, p in checks))
         checks = dict(zip(checks, res))
-        backends = []
-        for b in be:
-            backends.append(
-                {
-                    "id": b["id"],
-                    "name": b["name"],
-                    "check_type": b.get("check_type"),
-                    "servers": [
-                        {
-                            "id": s.get("id"),
-                            "name": s.get("name"),
-                            "address": s.get("address"),
-                            "port": s.get("port"),
-                            "ssl": bool(s.get("ssl")),
-                            "status": s.get("status"),
-                            "reachable": checks.get((s.get("address"), s.get("port"))),
-                        }
-                        for s in b.get("servers") or []
-                    ],
-                }
-            )
-        frontends = []
-        services = []
-        for f in fe:
-            acls = {a.get("name"): a for a in f.get("ha_acls") or []}
-            addrs = [f"{a.get('extaddr')}:{a.get('extaddr_port')}{' (SSL)' if a.get('extaddr_ssl') else ''}" for a in f.get("a_extaddr") or []]
-            public = _frontend_public(f, nets)
-            frontends.append({"id": f["id"], "name": f["name"], "status": f.get("status"), "type": f.get("type"), "addresses": addrs, "default_backend": f.get("backend_serverpool") or "", "public": public})
-            for i, act in enumerate(f.get("a_actionitems") or []):
-                if act.get("action") != "use_backend":
-                    continue
-                acl = acls.get(act.get("acl")) or {}
-                services.append(
-                    {
-                        "frontend_id": f["id"],
-                        "frontend": f["name"],
-                        "frontend_status": f.get("status"),
-                        "public": public,
-                        "action_id": i,
-                        "acl": act.get("acl"),
-                        "match": acl.get("expression"),
-                        "host": acl.get("value"),
-                        "backend": act.get("backend"),
-                    }
-                )
-        return web.json_response({"frontends": frontends, "backends": backends, "services": services})
+        for b in view["backends"]:
+            for s in b["servers"]:
+                s["reachable"] = checks.get((s.get("address"), s.get("port")))
+        return web.json_response(view)
 
     async def haproxy_server(self, req: web.Request) -> web.Response:
         """Alterar um servidor de um backend (estado, endereço, porta, SSL)."""
-        pf = self._need_pf()
+        fw = self._need_fw()
         body = await _body(req)
-        patch: dict[str, Any] = {"parent_id": int(body["backend_id"]), "id": int(body["server_id"])}
+        bid, sid = str(body.get("backend_id") or ""), str(body.get("server_id") or "")
+        if not UUID_RE.match(bid) or not UUID_RE.match(sid):
+            _fail(web.HTTPBadRequest, "Identificador inválido")
+        fields: dict[str, Any] = {}
         if "status" in body:
-            if body["status"] not in ("active", "disabled", "backup", "inactive"):
+            if body["status"] not in ("active", "disabled", "backup"):
                 raise web.HTTPBadRequest(text=json.dumps({"error": "Estado inválido"}), content_type="application/json")
-            patch["status"] = body["status"]
+            fields["mode"] = body["status"]
+            if body["status"] != "disabled":
+                fields["enabled"] = "1"
         if "address" in body:
             addr = str(body["address"]).strip()
             try:
@@ -808,19 +944,24 @@ class App:
             except ValueError:
                 if not FQDN_RE.match(addr) and not HOSTNAME_RE.match(addr):
                     raise web.HTTPBadRequest(text=json.dumps({"error": "Endereço inválido"}), content_type="application/json") from None
-            patch["address"] = addr
+            fields["address"] = addr
         if "port" in body:
             port = int(body["port"])
             if not 1 <= port <= 65535:
                 raise web.HTTPBadRequest(text=json.dumps({"error": "Porta inválida"}), content_type="application/json")
-            patch["port"] = str(port)
+            fields["port"] = str(port)
         if "ssl" in body:
-            patch["ssl"] = bool(body["ssl"])
+            fields["ssl"] = "1" if body["ssl"] is True else "0"
+        if not fields:
+            _fail(web.HTTPBadRequest, "Nada para alterar")
         async with self._write_lock:
-            # os ids são posicionais: confirmar que ainda apontam para o mesmo backend/servidor
-            be = await pf.haproxy_backends()
-            b = next((x for x in be if x["id"] == patch["parent_id"]), None)
-            sv = next((x for x in (b or {}).get("servers") or [] if x.get("id") == patch["id"]), None)
+            # confirmar que o servidor ainda é o que a página mostrou
+            _raw, view, _nets = await self._hap_state(fw)
+            b = next((x for x in view["backends"] if x["id"] == bid), None)
+            sv = next((x for x in (b or {}).get("servers") or [] if x.get("id") == sid), None)
+            shared = [x["name"] for x in view["backends"] if x["id"] != bid and any(y.get("id") == sid for y in x["servers"])]
+            if shared:
+                _fail(web.HTTPConflict, f"Este servidor também é usado por {', '.join(shared)}; altera-o no OPNsense")
             if (
                 not b
                 or not sv
@@ -830,23 +971,25 @@ class App:
                 or str(sv.get("port")) != str(body.get("orig_port"))
             ):
                 _fail(web.HTTPConflict, "A configuração do HAProxy mudou entretanto; recarrega a página")
-            await pf.patch("services/haproxy/backend/server", patch)
-            await pf.haproxy_apply()
+            await fw.hap_set("server", sid, fields)
+            await fw.haproxy_apply()
         return web.json_response({"ok": True})
 
     async def haproxy_service(self, req: web.Request) -> web.Response:
-        """Publicar um serviço novo: backend + servidor + ACL host_matches + use_backend num frontend."""
-        pf = self._need_pf()
+        """Publicar um serviço novo: servidor + backend + ACL do host + ação use_backend ligada ao frontend."""
+        fw = self._need_fw()
         body = await _body(req)
         host = str(body.get("host") or "").strip().lower()
         name = str(body.get("name") or "").strip()
         addr = str(body.get("address") or "").strip()
+        fe_id = str(body.get("frontend_id") or "")
         try:
             port = int(body.get("port"))
-            fe_id = int(body.get("frontend_id"))
         except (TypeError, ValueError):
-            raise web.HTTPBadRequest(text=json.dumps({"error": "Porta ou frontend inválidos"}), content_type="application/json") from None
-        ssl = bool(body.get("ssl"))
+            raise web.HTTPBadRequest(text=json.dumps({"error": "Porta inválida"}), content_type="application/json") from None
+        ssl = body.get("ssl") is True
+        if not UUID_RE.match(fe_id):
+            _fail(web.HTTPBadRequest, "Frontend inválido")
         if not FQDN_RE.match(host):
             raise web.HTTPBadRequest(text=json.dumps({"error": "Domínio inválido"}), content_type="application/json")
         if not NAME_RE.match(name):
@@ -858,109 +1001,150 @@ class App:
         if not 1 <= port <= 65535:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Porta inválida"}), content_type="application/json")
         async with self._write_lock:
-            fe, be, interfaces, vlans = await asyncio.gather(pf.haproxy_frontends(), pf.haproxy_backends(), pf.interfaces(), pf.vlans())
-            f = next((x for x in fe if x["id"] == fe_id), None)
-            if not f:
+            raw, view, _nets = await self._hap_state(fw)
+            f_raw = next((x for x in raw["frontends"] if x["uuid"] == fe_id), None)
+            f = next((x for x in view["frontends"] if x["id"] == fe_id), None)
+            if not f or not f_raw:
                 raise web.HTTPBadRequest(text=json.dumps({"error": "Frontend não existe"}), content_type="application/json")
             if f.get("name") != body.get("frontend_name"):
                 _fail(web.HTTPConflict, "A configuração do HAProxy mudou entretanto; recarrega a página")
-            if _frontend_public(f, _iface_networks(interfaces, vlans)) and body.get("confirm_public") is not True:
+            if f.get("type") != "http" or f.get("status") != "active":
+                _fail(web.HTTPBadRequest, "Só é possível publicar em frontends HTTP ligados")
+            if f["public"] and body.get("confirm_public") is not True:
                 _fail(web.HTTPBadRequest, "Este frontend é público: confirma que o serviço fica acessível da Internet")
-            if any(b["name"].lower() == name.lower() for b in be):
-                raise web.HTTPConflict(text=json.dumps({"error": f"Já existe um backend '{name}'"}), content_type="application/json")
-            for x in fe:
-                for a in x.get("ha_acls") or []:
-                    if str(a.get("value", "")).lower() == host:
-                        raise web.HTTPConflict(text=json.dumps({"error": f"{host} já está publicado no frontend {x['name']}"}), content_type="application/json")
-                    if x["id"] == fe_id and a.get("name") == name:
-                        raise web.HTTPConflict(text=json.dumps({"error": f"Já existe uma ACL '{name}' no frontend"}), content_type="application/json")
-            await pf.post(
-                "services/haproxy/backend",
-                {
-                    "name": name,
-                    "check_type": "none",
-                    "agent_port": "",
-                    "persist_cookie_name": "",
-                    "servers": [{"name": name, "address": addr, "port": str(port), "ssl": ssl, "sslserververify": False, "status": "active"}],
-                },
-            )
+            low = name.lower()
+            for kind in ("backends", "servers", "acls", "actions"):
+                if any(str(x.get("name") or "").lower() == low for x in raw[kind]):
+                    _fail(web.HTTPConflict, f"Já existe um objeto '{name}' no HAProxy ({kind}); escolhe outro nome")
+            for a in raw["acls"]:
+                expr = str(a.get("expression") or "")
+                if expr.startswith("hdr") and str(a.get(expr) or "").lower() == host:
+                    _fail(web.HTTPConflict, f"{host} já está publicado (ACL {a.get('name')})")
+            created: list[tuple[str, str]] = []
+            orig_actions = str(f_raw.get("linkedActions") or "")
+            fe_changed = False
             try:
-                await pf.post("services/haproxy/frontend/acl", {"parent_id": fe_id, "name": name, "expression": "host_matches", "value": host})
-                await pf.post("services/haproxy/frontend/action", {"parent_id": fe_id, "action": "use_backend", "acl": name, "backend": name})
-                await pf.haproxy_apply()
-            except ApiError:
-                # desfazer o que ficou a meio para não deixar configuração órfã nem pendente
-                await self._rollback_service(pf, fe_id, name)
+                sid = await fw.hap_add(
+                    "server",
+                    {"enabled": "1", "name": name, "description": host, "address": addr, "port": str(port),
+                     "mode": "active", "type": "static", "ssl": "1" if ssl else "0", "sslVerify": "0"},
+                )
+                created.append(("server", sid))
+                bid = await fw.hap_add(
+                    "backend",
+                    {"enabled": "1", "name": name, "description": host, "mode": "http", "algorithm": "source",
+                     "linkedServers": sid, "healthCheckEnabled": "0", "forwardFor": "1"},
+                )
+                created.append(("backend", bid))
+                aclid = await fw.hap_add("acl", {"name": name, "description": host, "expression": "hdr", "hdr": host})
+                created.append(("acl", aclid))
+                actid = await fw.hap_add(
+                    "action",
+                    {"enabled": "1", "name": name, "description": host, "testType": "if", "linkedAcls": aclid,
+                     "operator": "and", "type": "use_backend", "use_backend": bid},
+                )
+                created.append(("action", actid))
+                await fw.hap_set("frontend", fe_id, {"linkedActions": ",".join([*_ids(orig_actions), actid])})
+                fe_changed = True
+                await fw.haproxy_apply()
+            except Exception:
+                # qualquer erro (API, rede, timeout): desfazer o que ficou a meio, senão o próximo apply
+                # (ou a renovação do certificado) publicaria o serviço sem ninguém ter confirmado
+                await self._rollback(fw, fe_id if fe_changed else None, orig_actions, created)
                 raise
-        # regras mais largas antes desta (ex. host_ends_with) podem apanhar o domínio primeiro
-        broad = [
-            a.get("name") for a in f.get("ha_acls") or []
-            if a.get("expression") not in ("host_matches", None) and str(a.get("expression", "")).startswith("host")
-        ]
+        # condições mais largas (fim/início/regex do host) noutras ações podem apanhar o domínio primeiro
+        acls = {x["uuid"]: x for x in raw["acls"]}
+        acts = {x["uuid"]: x for x in raw["actions"]}
+        broad = sorted(
+            {
+                acls[a].get("name")
+                for aid in _ids(orig_actions)
+                for a in _ids((acts.get(aid) or {}).get("linkedAcls"))
+                if a in acls and str(acls[a].get("expression") or "") in ("hdr_beg", "hdr_end", "hdr_reg", "hdr_sub")
+            }
+        )
         warn = f"Atenção: o frontend tem regras mais largas antes desta ({', '.join(broad)})" if broad else None
         return web.json_response({"ok": True, "message": warn})
 
     async def haproxy_service_delete(self, req: web.Request) -> web.Response:
-        """Despublicar: apaga a ação use_backend, a ACL (se mais nenhuma ação a usar) e, se pedido, o backend."""
-        pf = self._need_pf()
-        fe_id = int(req.query["frontend_id"])
-        action_id = int(req.query["action_id"])
+        """Despublicar: tira a ação do frontend e apaga-a, a ACL (se mais nenhuma ação a usar) e, se pedido, o backend."""
+        fw = self._need_fw()
+        fe_id = req.query.get("frontend_id", "")
+        action_id = req.query.get("action_id", "")
         acl_name = req.query.get("acl", "")
         backend = req.query.get("backend", "")
         drop_backend = req.query.get("drop_backend") == "1"
+        if not UUID_RE.match(fe_id) or not UUID_RE.match(action_id):
+            _fail(web.HTTPBadRequest, "Identificador inválido")
         async with self._write_lock:
-            fe, be = await asyncio.gather(pf.haproxy_frontends(), pf.haproxy_backends())
-            f = next((x for x in fe if x["id"] == fe_id), None)
-            actions = (f or {}).get("a_actionitems") or []
-            if not f or action_id >= len(actions):
+            raw, view, _nets = await self._hap_state(fw)
+            svc = next((x for x in view["services"] if x["frontend_id"] == fe_id and x["action_id"] == action_id), None)
+            # confirmar que o serviço ainda é o mesmo (a configuração pode ter mudado)
+            if not svc:
                 raise web.HTTPNotFound(text=json.dumps({"error": "Serviço não encontrado"}), content_type="application/json")
-            act = actions[action_id]
-            # confirmar que o índice ainda aponta para o mesmo serviço (a lista pode ter mudado)
-            if act.get("action") != "use_backend" or act.get("acl") != acl_name or act.get("backend") != backend:
+            if (svc.get("acl") or "") != acl_name or (svc.get("backend") or "") != backend:
                 raise web.HTTPConflict(text=json.dumps({"error": "A configuração mudou entretanto; recarrega a página"}), content_type="application/json")
+            f_raw = next(x for x in raw["frontends"] if x["uuid"] == fe_id)
+            act = next(x for x in raw["actions"] if x["uuid"] == action_id)
             msg = None
+            err: BaseException | None = None
             try:
-                await pf.delete("services/haproxy/frontend/action", parent_id=fe_id, id=action_id)
-                if not any(i != action_id and a.get("acl") == acl_name for i, a in enumerate(actions)):
-                    acl_idx = next((i for i, a in enumerate(f.get("ha_acls") or []) if a.get("name") == acl_name), None)
-                    if acl_idx is not None:
-                        await pf.delete("services/haproxy/frontend/acl", parent_id=fe_id, id=acl_idx)
+                await fw.hap_set("frontend", fe_id, {"linkedActions": ",".join(i for i in _ids(f_raw.get("linkedActions")) if i != action_id)})
+                # a ação (e as suas ACLs) só se apaga se nenhum outro frontend a usar
+                in_other_fe = any(x["uuid"] != fe_id and action_id in _ids(x.get("linkedActions")) for x in raw["frontends"])
+                if not in_other_fe:
+                    await fw.hap_del("action", action_id)
+                    others = [x for x in raw["actions"] if x["uuid"] != action_id]
+                    acls = {x["uuid"]: x for x in raw["acls"]}
+                    for acl_id in _ids(act.get("linkedAcls")):
+                        # só a ACL do domínio; as de origem (ex. rede local) são partilhadas e ficam
+                        if not str((acls.get(acl_id) or {}).get("expression") or "").startswith("hdr"):
+                            continue
+                        if not any(acl_id in _ids(x.get("linkedAcls")) for x in others):
+                            await fw.hap_del("acl", acl_id)
+                else:
+                    others = list(raw["actions"])
                 if drop_backend:
-                    still_used = any(
-                        x.get("backend_serverpool") == backend
-                        or any(
-                            a.get("backend") == backend
-                            for i, a in enumerate(x.get("a_actionitems") or [])
-                            if not (x["id"] == fe_id and i == action_id)
-                        )
-                        for x in fe
+                    be_id = str(act.get("use_backend") or "")
+                    still_used = (
+                        any(be_id in (str(x.get("use_backend") or ""), str(x.get("map_use_backend_default") or "")) for x in others)
+                        or any(str(x.get("defaultBackend") or "") == be_id for x in raw["frontends"])
                     )
-                    b = next((x for x in be if x["name"] == backend), None)
+                    b = next((x for x in raw["backends"] if x["uuid"] == be_id), None)
                     if still_used:
                         msg = f"Backend {backend} mantido: ainda é usado noutro sítio"
                     elif b:
-                        await pf.delete("services/haproxy/backend", id=b["id"])
-            finally:
-                # aplicar sempre: não deixar alterações parciais pendentes para o próximo apply
-                await pf.haproxy_apply()
+                        await fw.hap_del("backend", be_id)
+                        other_be = [x for x in raw["backends"] if x["uuid"] != be_id]
+                        for sid in _ids(b.get("linkedServers")):
+                            used = any(sid in _ids(x.get("linkedServers")) for x in other_be) or any(
+                                sid in _ids(x.get("use_server")) for x in raw["actions"]
+                            )
+                            if not used:
+                                await fw.hap_del("server", sid)
+            except Exception as e:  # noqa: BLE001
+                err = e
+            # aplicar sempre: não deixar alterações parciais pendentes para o próximo apply
+            try:
+                await fw.haproxy_apply()
+            except Exception as e:  # noqa: BLE001
+                if err is None:
+                    raise
+                _LOGGER.error("HAProxy não aplicado depois de um erro ao remover o serviço: %s", e)
+            if err is not None:
+                raise err
         return web.json_response({"ok": True, "message": msg})
 
-    async def _rollback_service(self, pf: PfSense, fe_id: int, name: str) -> None:
+    async def _rollback(self, fw: OPNsense, fe_id: str | None, orig_actions: str, created: list[tuple[str, str]]) -> None:
         try:
-            fe, be = await asyncio.gather(pf.haproxy_frontends(), pf.haproxy_backends())
-            f = next((x for x in fe if x["id"] == fe_id), {})
-            for i, a in reversed(list(enumerate(f.get("a_actionitems") or []))):
-                if a.get("acl") == name and a.get("backend") == name:
-                    await pf.delete("services/haproxy/frontend/action", parent_id=fe_id, id=i)
-            for i, a in reversed(list(enumerate(f.get("ha_acls") or []))):
-                if a.get("name") == name:
-                    await pf.delete("services/haproxy/frontend/acl", parent_id=fe_id, id=i)
-            for b in be:
-                if b["name"] == name:
-                    await pf.delete("services/haproxy/backend", id=b["id"])
-            await pf.haproxy_apply()
-        except ApiError as err:
-            _LOGGER.error("Rollback do serviço %s falhou: %s", name, err)
+            if fe_id:
+                await fw.hap_set("frontend", fe_id, {"linkedActions": orig_actions})
+            for kind, uuid in reversed(created):
+                await fw.hap_del(kind, uuid)
+            # o configtest regenera o ficheiro do HAProxy: repô-lo a partir da configuração restaurada
+            await fw.haproxy_test()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.error("Rollback do serviço falhou (rever o HAProxy no OPNsense): %s", err)
 
 
 @web.middleware
@@ -1031,8 +1215,8 @@ def build_app(opts: dict) -> web.Application:
 
 def main() -> None:
     opts = json.loads(OPTIONS_FILE.read_text()) if OPTIONS_FILE.exists() else {}
-    if not opts.get("pfsense_api_key"):
-        _LOGGER.warning("Chave do pfSense em falta nas opções")
+    if not opts.get("opnsense_api_key") or not opts.get("opnsense_api_secret"):
+        _LOGGER.warning("Chave/segredo da API do OPNsense em falta nas opções")
     if not opts.get("omada_client_id"):
         _LOGGER.warning("Credenciais do Omada em falta nas opções")
     web.run_app(build_app(opts), host="0.0.0.0", port=int(os.environ.get("REDE_PORT", "8099")), access_log=None)

@@ -260,11 +260,11 @@ function reservationDialog(m, after) {
     { name: "iface", label: "Rede", type: "select", value: m.iface, options: (isNew ? servers : servers.filter((s) => s.id === m.iface)).map((s) => ({ value: s.id, label: `${s.descr} · ${s.net || ""}` })), hint: isNew ? "" : "Para mudar de rede, apaga a reserva e cria outra." },
     { name: "mac", label: "MAC", value: m.mac, required: true, placeholder: "aa:bb:cc:dd:ee:ff" },
     { name: "ip", label: "IP", value: m.ip, required: true, hint: rangeHint },
-    { name: "hostname", label: "Hostname (DNS)", value: m.hostname || slugHost(m.descr), hint: "Só letras, números e '-'. Fica registado no DNS do pfSense." },
+    { name: "hostname", label: "Hostname (DNS)", value: m.hostname || slugHost(m.descr), hint: "Só letras, números e '-'. É o nome que o DHCP (Kea) do OPNsense entrega ao equipamento." },
     { name: "descr", label: "Descrição", value: m.descr },
     { name: "omada_name", label: "Usar a descrição como nome do cliente no Omada", type: "checkbox", value: true },
   ], async (v) => {
-    if (!confirm(`${isNew ? "Criar" : "Alterar"} a reserva ${v.mac} → ${v.ip} no pfSense e aplicar o DHCP?`)) throw new Error("Cancelado");
+    if (!confirm(`${isNew ? "Criar" : "Alterar"} a reserva ${v.mac} → ${v.ip} no OPNsense e aplicar o DHCP?`)) throw new Error("Cancelado");
     const r = await api("api/dhcp", { method: "POST", body: { ...v, id: m.id, orig_mac: m.mac, orig_iface: isNew ? undefined : m.iface } });
     if (r.omada && !r.omada.startsWith("nome")) alert(r.omada);
     await after();
@@ -386,7 +386,8 @@ loaders.haproxy = async () => {
       const st = sv.status === "active"
         ? (sv.reachable === false ? `<span class="dot poor"></span>sem resposta` : sv.reachable ? `<span class="dot good"></span>ativo` : `<span class="dot wired"></span>ativo`)
         : `<span class="dot off"></span>${esc(sv.status)}`;
-      const toggle = sv.status === "active"
+      // "backup" também está ligado: o botão desliga-o (não o passa a ativo)
+      const toggle = sv.status !== "disabled"
         ? `<button class="small danger" data-srv="${b.id}:${sv.id}:disabled">Desligar</button>`
         : `<button class="small" data-srv="${b.id}:${sv.id}:active">Ligar</button>`;
       return { html: `<span class="mono">${esc(sv.address)}:${esc(sv.port)}</span>${sv.ssl ? '<span class="tag">SSL</span>' : ""}`, st, actions: `${toggle} <button class="small" data-edit-srv="${b.id}:${sv.id}">Editar</button>` };
@@ -410,7 +411,7 @@ $("#h-services").addEventListener("click", async (ev) => {
     const sv = b.servers.find((x) => x.id == sid);
     if (!confirm(`${status === "active" ? "Ligar" : "Desligar"} o servidor ${sv.name} (${sv.address}:${sv.port}) do backend ${b.name} e aplicar o HAProxy?`)) return;
     try {
-      await api("api/haproxy/server", { method: "POST", body: { backend_id: +bid, server_id: +sid, status, ...srvId(b, sv) } });
+      await api("api/haproxy/server", { method: "POST", body: { backend_id: bid, server_id: sid, status, ...srvId(b, sv) } });
       await loaders.haproxy();
     } catch (e) { alert(e.message); }
   } else if (t.unpub) {
@@ -435,7 +436,7 @@ $("#h-services").addEventListener("click", async (ev) => {
       { name: "ssl", label: "Ligar ao servidor por HTTPS (SSL)", type: "checkbox", value: sv.ssl },
     ], async (v) => {
       if (!confirm(`Alterar ${b.name} para ${v.address}:${v.port} e aplicar o HAProxy?`)) throw new Error("Cancelado");
-      await api("api/haproxy/server", { method: "POST", body: { backend_id: +bid, server_id: +sid, address: v.address, port: +v.port, ssl: v.ssl, ...srvId(b, sv) } });
+      await api("api/haproxy/server", { method: "POST", body: { backend_id: bid, server_id: sid, address: v.address, port: +v.port, ssl: v.ssl, ...srvId(b, sv) } });
       await loaders.haproxy();
     });
   }
@@ -446,7 +447,7 @@ $("#h-new").addEventListener("click", () => {
   const fes = hap.frontends.filter((f) => f.status === "active" && f.type === "http");
   dialog("Publicar serviço no HAProxy", [
     { name: "frontend_id", label: "Frontend", type: "select", value: fes[0] && fes[0].id, options: fes.map((f) => ({ value: f.id, label: `${f.public ? "🌐 INTERNET · " : "🏠 LAN · "}${f.name} · ${f.addresses.join(", ")}` })), hint: "🌐 = o serviço fica acessível da Internet." },
-    { name: "host", label: "Domínio", required: true, placeholder: "servico.exemplo.net", hint: "Tem de estar coberto pelo certificado do frontend (ex. *.exemplo.net); o pfSense recusa os outros com 503." },
+    { name: "host", label: "Domínio", required: true, placeholder: "servico.exemplo.net", hint: "Tem de estar coberto pelo certificado do frontend (ex. *.exemplo.net); senão o browser mostra um erro de certificado." },
     { name: "name", label: "Nome do backend", required: true, placeholder: "Servico" },
     { name: "address", label: "IP do servidor", required: true, placeholder: "192.168.1.x" },
     { name: "port", label: "Porta do servidor", type: "number", required: true },
@@ -455,7 +456,7 @@ $("#h-new").addEventListener("click", () => {
     const fe = hap.frontends.find((f) => f.id == v.frontend_id);
     const pub = !!fe.public;
     if (!confirm(`Publicar ${v.host} → ${v.address}:${v.port} no frontend ${fe.name}${pub ? " (FICA ACESSÍVEL DA INTERNET)" : ""} e aplicar o HAProxy?`)) throw new Error("Cancelado");
-    const r = await api("api/haproxy/service", { method: "POST", body: { ...v, frontend_id: +v.frontend_id, frontend_name: fe.name, port: +v.port, confirm_public: pub } });
+    const r = await api("api/haproxy/service", { method: "POST", body: { ...v, frontend_id: v.frontend_id, frontend_name: fe.name, port: +v.port, confirm_public: pub } });
     if (r.message) alert(r.message);
     await loaders.haproxy();
   }, "Publicar");
